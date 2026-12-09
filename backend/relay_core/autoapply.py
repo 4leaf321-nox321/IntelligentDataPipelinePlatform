@@ -4,18 +4,26 @@
 
     "auto_apply": true
     "auto_apply": {"after_manual": 3, "max_changes": 500, "allow_gone": false}
+    "auto_apply": {"after_manual": 3, "max_changes": null}      ← 건수 제한 없음
 
 - **타이머가 돌린 실행에만** 쓴다. 사람의 「지금 실행」 · MCP 의 실행은 계획만 올린다 — 적용은
   사람이라는 약속(ADR 0001 §2)은 그대로이고, 이것은 사람이 정의 판을 켜며 정한 예외다.
 - 기준(모두 넘어야 한다): 대상의 미리보기에 오류가 없다 · 사람이 적용한 것이 `after_manual` 번
-  이상이다(처음 몇 번은 사람이 계획을 읽는다) · 생성 + 고침이 `max_changes` 이하다 · 지움(사용
-  중지 · 선 끊기)이 없다(`allow_gone` 이면 있어도 된다).
+  이상이다(처음 몇 번은 사람이 계획을 읽는다) · 생성 + 고침이 `max_changes` 이하다(`null` 이면
+  건수를 보지 않는다) · 지움(사용 중지 · 선 끊기)이 없다(`allow_gone` 이면 있어도 된다).
+- **나눠 보내는 계획도 적용한다**(2026-12-09) — 사람의 [적용] 과 같은 길(`runner.apply`)로
+  조각마다 미리 보기 → 적용을 잇고, 뒤 조각의 미리 보기에 오류가 나면 거기서 멈춘다(앞 조각은
+  들어가 있다 — 실행이 「중단」 으로 끝나 알림이 가고, 사람의 [적용] 이 그 조각부터 잇는다).
+  전에는 큰 계획이라 늘 사람에게 넘겨, `max_changes` 를 아무리 올려도 묶음이 조각 상한(8MB ·
+  관계 5,000건)을 넘는 날은 자동 적용이 되지 않았다. 큰 변경을 사람이 볼지는 `max_changes` 가
+  정한다.
 - 못 넘으면 계획은 그대로 기다린다 — 이력에 까닭(`auto_skipped`)이 남고 홈 「남은 일」 이
   사람에게 말한다.
 """
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
@@ -36,8 +44,9 @@ class AutoApplyError(ValueError):
 class Policy:
     after_manual: int = 3
     """사람이 적용한 것이 이만큼 된 뒤부터 — 처음 몇 번은 사람이 계획을 읽는다."""
-    max_changes: int = 500
-    """한 번에 생성 + 고침이 이것보다 많으면 사람에게 넘긴다(원천이 갑자기 크게 바뀐 날)."""
+    max_changes: int | None = 500
+    """한 번에 생성 + 고침이 이것보다 많으면 사람에게 넘긴다(원천이 갑자기 크게 바뀐 날).
+    None 이면 건수를 보지 않는다(정의에 `null` — 원천이 원래 크게 자주 바뀌는 파이프라인)."""
     allow_gone: bool = False
     """지움(사용 중지 · 선 끊기)이 있어도 적용하나 — 기본은 사람에게 넘긴다."""
 
@@ -63,8 +72,10 @@ def check(spec: Any) -> Policy | None:
         raise AutoApplyError(
             "auto_apply.after_manual은 1 이상의 정수여야 합니다(첫 적재는 사람이 적용)."
         )
-    if not isinstance(most, int) or isinstance(most, bool) or most < 0:
-        raise AutoApplyError("auto_apply.max_changes는 0 이상의 정수여야 합니다.")
+    if most is not None and (not isinstance(most, int) or isinstance(most, bool) or most < 0):
+        raise AutoApplyError(
+            "auto_apply.max_changes는 0 이상의 정수 또는 null(건수 제한 없음)이어야 합니다."
+        )
     if not isinstance(gone, bool):
         raise AutoApplyError("auto_apply.allow_gone은 true 또는 false여야 합니다.")
     return Policy(after_manual=after, max_changes=most, allow_gone=gone)
@@ -74,10 +85,12 @@ def label(policy: Policy | None) -> str:
     if policy is None:
         return "미사용"
     gone = "삭제 포함" if policy.allow_gone else "삭제 없음"
-    return (
-        f"타이머 실행 · 사람 적용 {policy.after_manual}회 이후 · 변경 {policy.max_changes}건 "
-        f"이하 · {gone}"
+    most = (
+        "변경 건수 제한 없음"
+        if policy.max_changes is None
+        else f"변경 {policy.max_changes:,}건 이하"
     )
+    return f"타이머 실행 · 사람 적용 {policy.after_manual}회 이후 · {most} · {gone}"
 
 
 def manual_applies(state: State) -> int:
@@ -102,19 +115,18 @@ def decide(policy: Policy, state: State, outcome: Outcome) -> list[str]:
     if outcome.status != "planned" or state.pending is None or not state.pending.ok:
         reasons.append("대상의 미리 보기에 오류가 있습니다")
         return reasons
-    if state.pending.parts:
-        reasons.append(f"분할 번들 계획({state.pending.total}개)은 사람이 적용합니다")
-        return reasons
     done = manual_applies(state)
     if done < policy.after_manual:
         reasons.append(
             f"사람 적용이 {done}회입니다. {policy.after_manual}회 이후부터 자동 적용합니다"
         )
     changes, gone = totals(outcome.counts)
-    if changes > policy.max_changes:
-        reasons.append(f"생성 + 변경 {changes}건이 기준 {policy.max_changes}건을 초과합니다")
+    if policy.max_changes is not None and changes > policy.max_changes:
+        reasons.append(
+            f"생성 + 변경 {changes:,}건이 기준 {policy.max_changes:,}건을 초과합니다"
+        )
     if gone and not policy.allow_gone:
-        reasons.append(f"삭제 {gone}건이 포함되어 있습니다")
+        reasons.append(f"삭제 {gone:,}건이 포함되어 있습니다")
     return reasons
 
 
@@ -124,8 +136,11 @@ def after_run(
     outcome: Outcome,
     policy: Policy | None,
     submit: Submitter | None = None,
+    *,
+    progress: Callable[[int, int], None] | None = None,
 ) -> Outcome:
-    """타이머의 실행 뒤 — 기준을 넘으면 적용하고, 아니면 까닭을 이력에 남기고 그대로 둔다."""
+    """타이머의 실행 뒤 — 기준을 넘으면 적용하고, 아니면 까닭을 이력에 남기고 그대로 둔다.
+    `progress(조각, 전체)` — 나눠 보내는 계획을 어디까지 넣었나(작업 화면)."""
     from relay_core import runner
 
     if policy is None or outcome.status != "planned":
@@ -145,7 +160,7 @@ def after_run(
         return replace(
             outcome, message=f"{outcome.message} · 자동 적용 보류: {'; '.join(reasons)}"
         )
-    applied = runner.apply(pipeline, work, submit, by="auto")
+    applied = runner.apply(pipeline, work, submit, by="auto", progress=progress)
     return replace(
         outcome,
         status=applied.status,

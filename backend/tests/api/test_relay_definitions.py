@@ -333,6 +333,12 @@ def test_자동_적용은_정의에_적고_사람이_켜야_서고_틀리면_거
     assert detail["auto_apply_label"].startswith(
         "타이머 실행 · 사람 적용 3회 이후 · 변경 50건"
     )
+    # null 은 건수 제한 없음 — 객체가 많은 파이프라인(2026-12-09)
+    unlimited = _body(slug, drop, auto_apply={"max_changes": None})
+    assert _save(client, admin.headers, slug, unlimited).status_code == 201
+    client.post(f"/api/relay/pipelines/{slug}/definitions/2/activate", headers=admin.headers)
+    detail = client.get(f"/api/relay/pipelines/{slug}", headers=admin.headers).json()
+    assert "변경 건수 제한 없음" in detail["auto_apply_label"], detail["auto_apply_label"]
 
 
 def test_사용_중인_정의의_비밀은_그_역할_그_주소에만(

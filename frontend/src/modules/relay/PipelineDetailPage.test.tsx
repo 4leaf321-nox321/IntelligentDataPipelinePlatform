@@ -814,6 +814,19 @@ describe('파이프라인 상세 · 정의 판', () => {
     expect(within(dialog).getByText('auto_apply: true')).toBeInTheDocument()
   })
 
+  it('사용 — max_changes 가 null 이면 건수 제한 없음(빠진 것의 기본 500과 다르다)', async () => {
+    relayApi.definition.mockResolvedValue(bodyOf({ auto_apply: { after_manual: 2, max_changes: null } }))
+    await mount()
+    await userEvent.click(await screen.findByRole('button', { name: '정의 버전 4 사용' }))
+
+    const dialog = await screen.findByRole('dialog')
+    expect(
+      await within(dialog).findByText('대상의 미리 보기에 오류가 없으면 생성 + 변경 건수와 관계없이 적용'),
+    ).toBeInTheDocument()
+    expect(within(dialog).queryByText(/500건 이하/)).not.toBeInTheDocument()
+    expect(within(dialog).getByText(/분할 번들 계획도 차례로 미리 보기 후 적용/)).toBeInTheDocument()
+  })
+
   it('사용 — auto_apply 가 false 면 자동 적용을 말하지 않는다', async () => {
     relayApi.definition.mockResolvedValue(bodyOf({ auto_apply: false }))
     await mount()

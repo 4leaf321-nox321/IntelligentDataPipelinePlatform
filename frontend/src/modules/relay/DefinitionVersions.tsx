@@ -184,8 +184,11 @@ function AutoApplyNote({ found }: { found: Resource<DefinitionBody | null> }) {
           <li>실행 주기에 따른 실행에만 해당. [즉시 실행]과 AI(MCP)의 실행은 계획만 생성</li>
           <li>사람의 적용 {policy.after_manual}회 이후</li>
           <li>
-            대상의 미리 보기에 오류가 없고 생성 + 변경 {policy.max_changes.toLocaleString()}건 이하
+            {policy.max_changes === null
+              ? '대상의 미리 보기에 오류가 없으면 생성 + 변경 건수와 관계없이 적용'
+              : `대상의 미리 보기에 오류가 없고 생성 + 변경 ${policy.max_changes.toLocaleString()}건 이하`}
           </li>
+          <li>분할 번들 계획도 차례로 미리 보기 후 적용. 분할 번들의 미리 보기에 오류가 있으면 중단</li>
           <li>
             {policy.allow_gone
               ? '삭제(사용 중지 · 관계 해제)를 포함한 계획도 적용'

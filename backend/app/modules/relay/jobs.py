@@ -11,7 +11,7 @@ from __future__ import annotations
 import contextlib
 import logging
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import replace
 from typing import Any
 from urllib.parse import quote
@@ -190,6 +190,16 @@ def _slug_of(work: kinds.Work) -> str:
     return str(work.params.get("slug") or "")
 
 
+def _parts_shown(work: kinds.Work, stage: str) -> Callable[[int, int], None]:
+    """나눠 보내는 계획은 조각마다 미리 보기 → 적용 — 어디쯤인지 작업 화면에 보인다."""
+
+    def shown(part: int, total: int) -> None:
+        if total > 1:
+            work.progress(f"{stage}(분할 번들 {part}/{total})", part, total)
+
+    return shown
+
+
 def _run(work: kinds.Work, *, apply: bool) -> dict[str, Any]:
     with exclusive(work, _slug_of(work)):
         return _run_held(work, apply=apply)
@@ -201,12 +211,6 @@ def _run_held(work: kinds.Work, *, apply: bool) -> dict[str, Any]:
     reconciled = False
     if apply:
         pending = folder.load_state().pending
-
-        def shown(part: int, total: int) -> None:
-            # 나눠 보내는 계획은 조각마다 미리 보기 → 적용 — 어디쯤인지 작업 화면에 보인다.
-            if total > 1:
-                work.progress(f"적용(분할 번들 {part}/{total})", part, total)
-
         outcome, record = _engine(
             work,
             "relay_core.runner.apply",
@@ -214,7 +218,7 @@ def _run_held(work: kinds.Work, *, apply: bool) -> dict[str, Any]:
             folder,
             label="적용",
             progress_kw="progress",
-            on_progress=shown,
+            on_progress=_parts_shown(work, "적용"),
             # 승인한 계획 — 넣은 뒤 실행이 계획을 바꿨으면 적용하지 않는다
             # (`routes.pipeline_apply`).
             expect=str(work.params.get("plan") or "") or None,
@@ -261,6 +265,8 @@ def _run_held(work: kinds.Work, *, apply: bool) -> dict[str, Any]:
                 outcome,
                 found.auto_apply,
                 label="자동 적용",
+                progress_kw="progress",
+                on_progress=_parts_shown(work, "자동 적용"),
             )
     return {
         "ok": outcome.status != "blocked",

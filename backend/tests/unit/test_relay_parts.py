@@ -223,14 +223,82 @@ def test_일부만_들어간_채_원천이_바뀌면_들어간_조각을_기준�
     assert any(work.path("work").glob(f"{pending.run.split('/')[-1]}.*"))
 
 
-def test_나눠_보내는_계획은_자동으로_적용하지_않는다(
+def _manually_applied_once(work: Workdir) -> None:
+    """사람이 한 번 적용했다 — 자동 적용의 「사람 적용 N번 뒤」 를 채운다."""
+    state = work.load_state()
+    state.history.append({"at": "2026-12-01T00:00:00Z", "event": "applied", "job_id": "j"})
+    work.save_state(state)
+
+
+def test_나눠_보내는_계획도_자동_적용이_조각마다_잇는다(
+    tmp_path: Path, small_parts: None
+) -> None:
+    """전에는 나눠 보내는 계획을 늘 사람에게 넘겨, `max_changes` 를 올려도 묶음이 조각 상한을
+    넘는 날은 자동 적용이 되지 않았다(2026-12-09)."""
+    work = Workdir(tmp_path / "work", "t")
+    _manually_applied_once(work)
+    fake = FakeSubmitter()
+    pipeline = _split_pipeline(tmp_path, _rows())
+    outcome = runner.run(pipeline, work, fake)  # type: ignore[arg-type]
+    pending = work.load_state().pending
+    assert outcome.status == "planned" and pending is not None and pending.total >= 3
+    policy = autoapply.Policy(after_manual=1, max_changes=None)
+    assert autoapply.decide(policy, work.load_state(), outcome) == []
+
+    shown: list[tuple[int, int]] = []
+    done = autoapply.after_run(
+        pipeline,
+        work,
+        outcome,
+        policy,
+        fake,  # type: ignore[arg-type]
+        progress=lambda part, total: shown.append((part, total)),
+    )
+    total = pending.total
+    assert done.status == "applied" and "자동 적용" in done.message, done.message
+    assert len(fake.applied_jobs) == total
+    assert shown == [(k, total) for k in range(1, total + 1)]
+    state = work.load_state()
+    assert state.pending is None and state.applied_run == pending.run
+    parts_done = [one for one in state.history if one["event"] == "part_applied"]
+    assert len(parts_done) == total - 1 and all(one["by"] == "auto" for one in parts_done)
+    assert state.history[-1] == {**state.history[-1], "by": "auto", "parts": total}
+    assert autoapply.manual_applies(state) == 1  # 자동으로 한 것은 세지 않는다
+
+
+def test_자동_적용이_뒤_조각의_오류에서_멈추면_사람이_그_조각부터_잇는다(
     tmp_path: Path, small_parts: None
 ) -> None:
     work = Workdir(tmp_path / "work", "t")
+    _manually_applied_once(work)
+    fake = _FlakySubmitter(bad=2)
+    pipeline = _split_pipeline(tmp_path, _rows())
+    outcome = runner.run(pipeline, work, fake)  # type: ignore[arg-type]
+    policy = autoapply.Policy(after_manual=1, max_changes=None)
+
+    stopped = autoapply.after_run(pipeline, work, outcome, policy, fake)  # type: ignore[arg-type]
+    # 「중단」 이라 실행 작업이 ok=false 로 끝나 알림이 간다(`relay/alerts`).
+    assert stopped.status == "blocked" and "분할 번들 2/" in stopped.message
+    state = work.load_state()
+    assert state.pending is not None and state.pending.part == 1
+    assert fake.applied_jobs == {"job-1"}  # 첫 조각은 들어가 있다
+
+    resumed = runner.apply(pipeline, work, fake)  # type: ignore[arg-type]
+    assert resumed.status == "applied", resumed.message
+    assert work.load_state().applied_run == state.pending.run
+
+
+def test_건수_기준은_나눠_보내는_계획에도_전체로_센다(
+    tmp_path: Path, small_parts: None
+) -> None:
+    work = Workdir(tmp_path / "work", "t")
+    _manually_applied_once(work)
     outcome = runner.run(_split_pipeline(tmp_path, _rows()), work, FakeSubmitter())  # type: ignore[arg-type]
-    policy = autoapply.Policy(after_manual=0, max_changes=10_000)
-    reasons = autoapply.decide(policy, work.load_state(), outcome)
-    assert reasons and "분할 번들" in reasons[0]
+    # 모델 60 + 관계 30 — 첫 조각의 건수가 아니라 계획 전체
+    reasons = autoapply.decide(
+        autoapply.Policy(after_manual=1, max_changes=89), work.load_state(), outcome
+    )
+    assert reasons == ["생성 + 변경 90건이 기준 89건을 초과합니다"]
 
 
 def test_작은_묶음은_나누지_않는다(tmp_path: Path) -> None:

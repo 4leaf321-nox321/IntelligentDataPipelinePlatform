@@ -456,8 +456,8 @@ export interface DefinitionBody extends DefinitionVersion {
 export interface AutoApplyPolicy {
   /** 사람이 적용한 것이 이만큼 된 뒤부터 — 처음 몇 번은 사람이 계획을 읽는다. */
   after_manual: number
-  /** 한 번에 생성 + 고침이 이것보다 많으면 사람에게 넘긴다. */
-  max_changes: number
+  /** 한 번에 생성 + 고침이 이것보다 많으면 사람에게 넘긴다. null 이면 건수를 보지 않는다. */
+  max_changes: number | null
   /** 지움(사용 중지 · 선 끊기)이 있어도 적용하나. */
   allow_gone: boolean
 }
@@ -479,7 +479,8 @@ export function autoApplyOf(body: unknown): AutoApplyPolicy | null {
   const given = spec as Partial<AutoApplyPolicy>
   return {
     after_manual: given.after_manual ?? AUTO_APPLY_DEFAULT.after_manual,
-    max_changes: given.max_changes ?? AUTO_APPLY_DEFAULT.max_changes,
+    // null 은 「건수 제한 없음」 — 빠진 것(기본 500)과 다르다.
+    max_changes: given.max_changes === undefined ? AUTO_APPLY_DEFAULT.max_changes : given.max_changes,
     allow_gone: given.allow_gone ?? AUTO_APPLY_DEFAULT.allow_gone,
   }
 }
