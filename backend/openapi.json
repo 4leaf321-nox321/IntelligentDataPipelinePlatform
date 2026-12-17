@@ -3819,6 +3819,48 @@
         }
       }
     },
+    "/api/relay/consumer-names": {
+      "put": {
+        "tags": [
+          "relay"
+        ],
+        "summary": "Consumer Name Put",
+        "description": "후속 수신처의 표시 이름 — 지도 · 대상 목록에 토큰 이름 대신 보인다. 대상 SP 의 토큰\n이름은 바꾸지 않는다(SP 에 그런 API 가 없다). 빈 이름이면 표시 이름을 삭제한다.",
+        "operationId": "consumer_name_put_api_relay_consumer_names_put",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ConsumerNameIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConsumerNameOut"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/relay/overview": {
       "get": {
         "tags": [
@@ -6933,6 +6975,61 @@
           "new_password"
         ],
         "title": "ChangePasswordRequest"
+      },
+      "ConsumerNameIn": {
+        "properties": {
+          "server": {
+            "type": "string",
+            "maxLength": 500,
+            "title": "Server"
+          },
+          "token_id": {
+            "type": "string",
+            "maxLength": 64,
+            "title": "Token Id"
+          },
+          "name": {
+            "type": "string",
+            "maxLength": 500,
+            "title": "Name"
+          }
+        },
+        "type": "object",
+        "required": [
+          "server",
+          "token_id",
+          "name"
+        ],
+        "title": "ConsumerNameIn",
+        "description": "후속 수신처의 표시 이름(`consumers.py`) — 대상 SP 의 토큰 이름은 그대로다."
+      },
+      "ConsumerNameOut": {
+        "properties": {
+          "server": {
+            "type": "string",
+            "title": "Server"
+          },
+          "token_id": {
+            "type": "string",
+            "title": "Token Id"
+          },
+          "token_name": {
+            "type": "string",
+            "title": "Token Name"
+          },
+          "name": {
+            "type": "string",
+            "title": "Name"
+          }
+        },
+        "type": "object",
+        "required": [
+          "server",
+          "token_id",
+          "token_name",
+          "name"
+        ],
+        "title": "ConsumerNameOut"
       },
       "CreateAccountRequest": {
         "properties": {

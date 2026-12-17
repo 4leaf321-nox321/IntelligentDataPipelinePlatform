@@ -11,10 +11,14 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { sampleMap, withDraft, withManyTypes } from '@/modules/relay/fixtures'
 
-const relayApi = vi.hoisted(() => ({ map: vi.fn() }))
+const relayApi = vi.hoisted(() => ({ map: vi.fn(), putConsumerName: vi.fn() }))
 vi.mock('@/modules/relay/api', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/modules/relay/api')>()),
   relayApi,
+}))
+const auth = vi.hoisted(() => ({ admin: false }))
+vi.mock('@/shared/auth/AuthContext', () => ({
+  useAuth: () => ({ user: { id: 'u1', is_system_admin: auth.admin, memberships: [] } }),
 }))
 
 async function mount(entry = '/relay/map') {
@@ -27,7 +31,10 @@ async function mount(entry = '/relay/map') {
 }
 
 describe('연결 지도', () => {
-  beforeEach(() => vi.clearAllMocks())
+  beforeEach(() => {
+    vi.clearAllMocks()
+    auth.admin = false
+  })
 
   it('원천부터 그 너머까지 마디를 그리고, 살펴볼 것을 먼저 말한다', async () => {
     relayApi.map.mockResolvedValue(sampleMap())
@@ -179,6 +186,62 @@ describe('연결 지도', () => {
     await userEvent.click(screen.getByRole('button', { name: /새로 고침/ }))
     await waitFor(() => expect(relayApi.map).toHaveBeenCalledTimes(3))
     expect(relayApi.map).toHaveBeenLastCalledWith(false)
+  })
+
+  it('시스템 관리자는 후속 수신처를 클릭해 표시 이름을 변경한다 — 대상 SP의 토큰 이름은 그대로', async () => {
+    auth.admin = true
+    relayApi.map.mockResolvedValue(sampleMap())
+    relayApi.putConsumerName.mockResolvedValue({})
+    await mount()
+    await screen.findByText('plm-tasks')
+    const flow = within(document.querySelector<HTMLElement>('.react-flow')!)
+    const card = flow.getByText('리포트 아카이브').closest<HTMLElement>('[data-testid="relay-node-downstream"]')!
+    expect(card).toHaveClass('cursor-pointer')
+    expect(within(card).getByText("토큰 'report-sync' · 마지막 수신 2026-11-04T08:00")).toBeInTheDocument()
+    expect(screen.getByText(/후속 수신처를 클릭하면 표시 이름 변경/)).toBeInTheDocument()
+
+    fireEvent.click(flow.getByText('리포트 아카이브'))
+    const dialog = await screen.findByRole('dialog')
+    expect(within(dialog).getByText('후속 수신처 표시 이름 변경')).toBeInTheDocument()
+    expect(within(dialog).getByText('report-sync')).toBeInTheDocument()
+    expect(within(dialog).getByText('http://hub')).toBeInTheDocument()
+    const input = within(dialog).getByLabelText('표시 이름')
+    expect(input).toHaveValue('리포트 아카이브')
+    await userEvent.clear(input)
+    await userEvent.type(input, '  품질 리포트 ')
+    await userEvent.click(within(dialog).getByRole('button', { name: '저장' }))
+    await waitFor(() =>
+      expect(relayApi.putConsumerName).toHaveBeenCalledWith('http://hub', 'tok-report', '품질 리포트'),
+    )
+    // 저장하면 창을 닫고 지도를 다시 읽는다.
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument())
+    expect(relayApi.map).toHaveBeenCalledTimes(2)
+  })
+
+  it('표시 이름을 비우고 저장하면 토큰 이름으로 돌아간다', async () => {
+    auth.admin = true
+    relayApi.map.mockResolvedValue(sampleMap())
+    relayApi.putConsumerName.mockResolvedValue({})
+    await mount()
+    await screen.findByText('plm-tasks')
+    fireEvent.click(within(document.querySelector<HTMLElement>('.react-flow')!).getByText('리포트 아카이브'))
+    const dialog = await screen.findByRole('dialog')
+    await userEvent.clear(within(dialog).getByLabelText('표시 이름'))
+    expect(within(dialog).getByLabelText('표시 이름')).toHaveAttribute('placeholder', 'report-sync')
+    await userEvent.click(within(dialog).getByRole('button', { name: '저장' }))
+    await waitFor(() => expect(relayApi.putConsumerName).toHaveBeenCalledWith('http://hub', 'tok-report', ''))
+  })
+
+  it('시스템 관리자가 아니면 후속 수신처는 눌리지 않는다', async () => {
+    relayApi.map.mockResolvedValue(sampleMap())
+    await mount()
+    await screen.findByText('plm-tasks')
+    const flow = within(document.querySelector<HTMLElement>('.react-flow')!)
+    const card = flow.getByText('리포트 아카이브').closest<HTMLElement>('[data-testid="relay-node-downstream"]')!
+    expect(card).not.toHaveClass('cursor-pointer')
+    expect(screen.queryByText(/후속 수신처를 클릭하면 표시 이름 변경/)).not.toBeInTheDocument()
+    fireEvent.click(flow.getByText('리포트 아카이브'))
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
   })
 
   it('파이프라인이 없으면 정의를 어디 두는지 말한다', async () => {

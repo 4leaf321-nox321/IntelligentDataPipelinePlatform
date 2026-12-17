@@ -4,13 +4,17 @@
  *
  * 서버가 정의에서 매번 계산한다(손으로 그린 그림이 없다). 대상에 못 닿으면 그 대상만 빨갛게
  * 그리고 나머지는 그대로 — 대상 하나가 꺼졌다고 지도 전체가 안 뜨면 원인을 볼 자리가 없다.
+ *
+ * 후속 수신처의 이름은 대상 SP 에서 토큰을 발급할 때 적은 것이다. 시스템 관리자는 그 칸을 눌러 지도에
+ * 보일 표시 이름을 붙인다(`ConsumerNameDialog` — 대상 SP 의 토큰은 그대로).
  */
 
-import { useMemo, useRef } from 'react'
+import { useMemo, useRef, useState } from 'react'
 import { RadioTower, RefreshCw } from 'lucide-react'
 import { useSearchParams } from 'react-router-dom'
 
-import { relayApi } from '@/modules/relay/api'
+import { isRenamable, relayApi } from '@/modules/relay/api'
+import { ConsumerNameDialog } from '@/modules/relay/ConsumerNameDialog'
 import { TYPES_FOLD_AT, foldOf, foldTypes } from '@/modules/relay/fold'
 import {
   ATTENTION_FILTER,
@@ -25,6 +29,8 @@ import type { MapFilter } from '@/modules/relay/graph'
 import { SUMMARY_AT, summaryGraph } from '@/modules/relay/summary'
 import type { MapNode } from '@/modules/relay/api'
 import { RelayFlow } from '@/modules/relay/RelayFlow'
+import { useAuth } from '@/shared/auth/AuthContext'
+import { isSystemAdmin } from '@/shared/auth/roles'
 import { EmptyState } from '@/shared/components/EmptyState'
 import { ErrorNotice } from '@/shared/components/ErrorNotice'
 import { PageHeader } from '@/shared/components/PageHeader'
@@ -37,7 +43,7 @@ import { shownDateTime } from '@/shared/lib/datetime'
 const SELECT = 'border-input bg-background h-8 rounded-md border px-2 text-sm'
 
 /** 범례 — 선의 색 · 모양이 무엇을 말하나. 판정은 배지와 같은 표에서 온다. */
-function Legend() {
+function Legend({ canRename }: { canRename: boolean }) {
   const line = (className: string, dashed = false) => (
     <svg width="28" height="8" aria-hidden className={className}>
       <line
@@ -69,6 +75,9 @@ function Legend() {
       </li>
       <li>연결선 굵기 = 마지막 실행에서 해당 경로로 전송한 건수(타입 옆 숫자도 같음)</li>
       <li>타입이 {TYPES_FOLD_AT}개를 넘는 대상은 '타입 N개' 하나로 표시(클릭하면 각 타입 표시 · 숨김)</li>
+      {canRename && (
+        <li>후속 수신처를 클릭하면 표시 이름 변경(대상 SP의 토큰 이름은 그대로)</li>
+      )}
       <li className="flex items-center gap-1">
         <StatusBadge kind="relay_reconcile" value="drift" />
         N건 = 마지막 대조에서 대상 SP와 기준 출력이 다른 객체 수
@@ -101,6 +110,9 @@ export default function RelayMapPage() {
     return relayApi.map(probe)
   }, [])
   const [params, setParams] = useSearchParams()
+  const { user } = useAuth()
+  const canRename = isSystemAdmin(user)
+  const [renaming, setRenaming] = useState<MapNode | null>(null)
   const filter: MapFilter = {
     system: params.get('system') ?? '',
     target: params.get('target') ?? '',
@@ -148,9 +160,13 @@ export default function RelayMapPage() {
 
   /**
    * 원천 시스템 · 대상을 클릭하면 그 경로만 전체 보기로(초점 보기). 「타입 N개」 는 그 대상의
-   * 타입을 펼치고 접는다.
+   * 타입을 펼치고 접는다. 후속 수신처는 표시 이름 변경 창을 연다(시스템 관리자).
    */
   const focus = (node: MapNode) => {
+    if (node.kind === 'downstream') {
+      if (canRename && isRenamable(node)) setRenaming(node)
+      return
+    }
     const fold = foldOf(node)
     if (node.kind === 'type' && fold) {
       const next = new URLSearchParams(params)
@@ -311,7 +327,7 @@ export default function RelayMapPage() {
             </span>
           </div>
 
-          <Legend />
+          <Legend canRename={canRename} />
 
           {shownPipelines.length === 0 ? (
             <EmptyState
@@ -326,11 +342,21 @@ export default function RelayMapPage() {
                 graph={drawn?.graph ?? graph}
                 visible={drawn ? drawn.visible : visible}
                 onNodeClick={focus}
+                canRename={canRename}
               />
             </div>
           )}
         </>
       )}
+
+      <ConsumerNameDialog
+        node={renaming}
+        onClose={() => setRenaming(null)}
+        onSaved={() => {
+          setRenaming(null)
+          map.reload()
+        }}
+      />
     </div>
   )
 }

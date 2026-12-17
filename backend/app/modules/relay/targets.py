@@ -9,7 +9,8 @@
 저장값이 없거나 `RELAY_TARGET_FRESH_SECONDS` 보다 오래됐으면(타이머가 없는 개발 PC · 멈춘
 타이머) 그 대상만 직접 조회한다 — 대상끼리 병렬로. 0 이면 늘 직접 조회한다(옛 동작).
 
-**토큰은 저장하지 않는다** — 코어 현황에서는 수신자의 이름 · 담당 · 마지막 수신 시각만 남긴다.
+**토큰은 저장하지 않는다** — 코어 현황에서는 수신자 토큰의 id · 이름 · 담당 · 마지막
+수신 시각만 남긴다.
 파일은 이중화의 공용 폴더(`relay_work_dir` 의 부모 — 인증 정보 · 허용 주소와 같은 자리)에 둔다.
 """
 
@@ -87,6 +88,9 @@ def check(server: str, token: str, probe: Probe) -> dict[str, Any]:
         return entry
     entry["consumers"] = [
         {
+            # 토큰의 id — 이름이 같은 토큰을 가르고, 화면에서 붙인 표시 이름(`consumers.py`)이
+            # 이것에 붙는다. 비밀이 아니다(SP 가 폐기할 때 쓰는 번호).
+            "id": str(one.get("id") or ""),
             "name": str(one.get("name") or ""),
             "owner": one.get("owner"),
             "last_used_at": one.get("last_used_at"),

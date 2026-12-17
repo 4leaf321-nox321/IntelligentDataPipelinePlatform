@@ -27,6 +27,10 @@ def work(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return tmp_path
 
 
+#: 대상 SP 가 준 수신자 토큰의 id — 표시 이름(`consumers.py`)이 이것에 붙는다.
+TOKEN_ID = "3f0c6a52-8d1e-4f7a-9b2c-5e6d7f8a9b0c"
+
+
 class Probe:
     """대상 둘 — `a` 는 코어 현황까지 답하고, `b` 는 연결되지 않는다."""
 
@@ -39,7 +43,9 @@ class Probe:
             return 0, None
         if path == "/api/health":
             return 200, {"slug": "hub", "version": "v0.4.101", "app": "Hub"}
-        return 200, {"consumers": [{"name": "ra", "owner": "품질", "last_used_at": "x"}]}
+        return 200, {
+            "consumers": [{"id": TOKEN_ID, "name": "ra", "owner": "품질", "last_used_at": "x"}]
+        }
 
 
 def test_저장값이_새것이면_조회하지_않고_오래되면_그_대상만(work: Path) -> None:
@@ -47,7 +53,7 @@ def test_저장값이_새것이면_조회하지_않고_오래되면_그_대상�
     first = targets.current({"http://a": "tok", "http://b": ""}, probe)
     assert first["http://a"]["reachable"] and first["http://a"]["version"] == "v0.4.101"
     assert first["http://a"]["consumers"] == [
-        {"name": "ra", "owner": "품질", "last_used_at": "x"}
+        {"id": TOKEN_ID, "name": "ra", "owner": "품질", "last_used_at": "x"}
     ]
     assert not first["http://b"]["reachable"]
     saved = (work / targets.FILE).read_text(encoding="utf-8")

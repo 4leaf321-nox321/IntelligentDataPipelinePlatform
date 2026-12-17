@@ -10,11 +10,14 @@
  *
  * 타입은 이름 한 줄과 마지막 실행에서 보낸 건수만 싣는 작은 칸이다(대상 이름은 선이 말한다). 타입이 많은
  * 대상은 「타입 N개」 하나로 접혀 있고 누르면 펼친다(`fold.ts` — 화면의 말은 「타입 표시 · 타입 숨김」).
+ *
+ * 후속 수신처는 시스템 관리자에게만 눌린다 — 대상 SP 의 토큰 이름 대신 보일 표시 이름을 붙인다
+ * (`ConsumerNameDialog`). 붙인 것이면 작은 글이 원래 토큰 이름을 말한다.
  */
 
 import { Handle, Position } from '@xyflow/react'
 import type { Node, NodeProps } from '@xyflow/react'
-import { ChevronDown, ChevronRight, ExternalLink } from 'lucide-react'
+import { ChevronDown, ChevronRight, ExternalLink, Pencil } from 'lucide-react'
 import { Link } from 'react-router-dom'
 
 import { pipelineDetailOf } from '@/modules/relay/api'
@@ -25,8 +28,11 @@ import { StatusBadge, statusTone } from '@/shared/components/StatusBadge'
 import type { StatusKind, Tone } from '@/shared/components/StatusBadge'
 import { cn } from '@/shared/lib/utils'
 
-/** `sent` — 타입 마디로 오는 선의 건수(마지막 실행에서 보낸 것, 보이는 파이프라인 몫). */
-export type RelayFlowNode = Node<{ node: MapNode; sent?: number }, 'relay'>
+/**
+ * `sent` — 타입 마디로 오는 선의 건수(마지막 실행에서 보낸 것, 보이는 파이프라인 몫).
+ * `renamable` — 눌러서 표시 이름을 바꿀 수 있는 후속 수신처(시스템 관리자 · 토큰 id 를 앎).
+ */
+export type RelayFlowNode = Node<{ node: MapNode; sent?: number; renamable?: boolean }, 'relay'>
 export type ColumnFlowNode = Node<{ title: string }, 'column'>
 
 /** 마디의 상태를 어느 표로 읽나 — 상태가 있는 것은 파이프라인과 대상뿐이다. */
@@ -92,9 +98,11 @@ export function RelayNodeCard({ data }: NodeProps<RelayFlowNode>) {
   const pending = node.kind === 'pipeline' ? pipelineDetailOf(node) : null
   const planLink = node.status === 'pending' ? pending?.pending_link : ''
   const beyond = node.kind === 'downstream'
+  const renamable = beyond && Boolean(data.renamable)
   const title = [
     node.label,
     node.sub,
+    renamable ? '클릭하면 표시 이름을 변경합니다.' : '',
     pending?.late ? `지연: ${pending.late}` : '',
     ...(pending?.held ?? []).map((reason) => `수신 검증 중단: ${reason}`),
     driftTitle(node),
@@ -115,6 +123,7 @@ export function RelayNodeCard({ data }: NodeProps<RelayFlowNode>) {
         // 초안은 아직 안 돈다 — 선처럼 테두리도 점선으로.
         node.kind === 'pipeline' && node.status === 'draft' && 'border-dashed',
         beyond && 'bg-muted/30 text-muted-foreground border-dashed shadow-none',
+        renamable && 'hover:bg-muted/60 cursor-pointer',
       )}
       title={title}
     >
@@ -132,6 +141,7 @@ export function RelayNodeCard({ data }: NodeProps<RelayFlowNode>) {
           ) : (
             <p className="min-w-0 truncate text-sm font-medium">{node.label}</p>
           )}
+          {renamable && <Pencil className="size-3 shrink-0 opacity-60" aria-label="표시 이름 변경" />}
           <DriftBadge node={node} />
         </div>
         {node.sub && <p className="text-muted-foreground truncate text-xs">{node.sub}</p>}

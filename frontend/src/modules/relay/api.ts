@@ -47,6 +47,8 @@ export type SecretUse = Schemas['SecretUse']
 /** 허용 주소 — 원천 · 대상 SP 마다 서버 설정 · 화면에서 더한 것 · 사용 중인 정의의 것. */
 export type AllowedHostsOut = Schemas['AllowedHostsOut']
 export type AllowedList = Schemas['AllowedList']
+/** 후속 수신처의 표시 이름 — 대상 SP 의 토큰 이름 대신 지도 · 대상 목록에 보인다(토큰은 그대로). */
+export type ConsumerNameOut = Schemas['ConsumerNameOut']
 export type AliasEntry = Schemas['EntryIn']
 /** 값이 갈리는 칸 — 객체마다 같은 칸이 갈리면 모으는 칸(join · collect)으로 바꿀 후보. */
 export type InboxSplitField = Schemas['SplitFieldOut']
@@ -289,6 +291,26 @@ export function isPlanJob(job: Pick<RelayJob, 'kind' | 'summary'>): boolean {
 
 export function pipelineDetailOf(node: MapNode): PipelineNodeDetail {
   return (node.detail ?? {}) as PipelineNodeDetail
+}
+
+/** 후속 수신처 마디의 `detail` — 대상 SP 가 준 토큰(`relay/services.build_map`). */
+export type DownstreamNodeDetail = {
+  owner?: string | null
+  server?: string
+  /** 토큰의 id — 비었으면(옛 저장값) 표시 이름을 붙일 수 없다. */
+  token_id?: string
+  /** 대상 SP 의 토큰 이름 — 표시 이름이 있으면 `label` 은 그것이다. */
+  token_name?: string
+}
+
+export function downstreamDetailOf(node: MapNode): DownstreamNodeDetail {
+  return (node.kind === 'downstream' ? (node.detail ?? {}) : {}) as DownstreamNodeDetail
+}
+
+/** 표시 이름을 붙일 수 있는 후속 수신처인가 — 토큰 id 와 대상 주소를 알아야 한다. */
+export function isRenamable(node: MapNode): boolean {
+  const detail = downstreamDetailOf(node)
+  return Boolean(detail.token_id && detail.server)
 }
 
 /** 파이프라인 마디의 마지막 대조 — 어긋남 수 · 그 시각 · 대조하지 못했나. 파이프라인이 아니거나 대조한 적이 없으면 0. */
@@ -679,6 +701,9 @@ export const relayApi = {
   /** 화면에서 더한 주소를 통째로 바꾼다 — **사람만**(토큰 거절), 재시작 없이. */
   putAllowedHosts: (source: string[], target: string[]) =>
     api.put<AllowedHostsOut>('/relay/allowed-hosts', { source, target }),
+  /** 후속 수신처의 표시 이름 — 빈 이름이면 삭제(토큰 이름으로 표시). 시스템 관리자만. */
+  putConsumerName: (server: string, tokenId: string, name: string) =>
+    api.put<ConsumerNameOut>('/relay/consumer-names', { server, token_id: tokenId, name }),
   /** 화면에서 넣은 값을 지운다 — 서버 설정(.env)의 값은 그대로다. */
   deleteSecret: (name: string) =>
     api.delete<{ name: string; status: string }>(`/relay/secrets/${encodeURIComponent(name)}`),

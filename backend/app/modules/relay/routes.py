@@ -20,6 +20,7 @@ from app.modules.jobs import services as job_services
 from app.modules.relay import allow as relay_allow
 from app.modules.relay import (
     approval,
+    consumers,
     definitions,
     inbound,
     overview,
@@ -37,6 +38,8 @@ from app.modules.relay.schemas import (
     AlertWebhookTestOut,
     AllowedHostsIn,
     AllowedHostsOut,
+    ConsumerNameIn,
+    ConsumerNameOut,
     DefinitionIn,
     DefinitionOut,
     DefinitionSaved,
@@ -118,6 +121,17 @@ def relay_map(
     db: Session = Depends(get_db),
 ) -> RelayMap:
     return services.build_map(db, probe=probe)
+
+
+@router.put("/consumer-names", response_model=ConsumerNameOut)
+def consumer_name_put(
+    body: ConsumerNameIn,
+    user: User = Depends(require_system_admin),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """후속 수신처의 표시 이름 — 지도 · 대상 목록에 토큰 이름 대신 보인다. 대상 SP 의 토큰
+    이름은 바꾸지 않는다(SP 에 그런 API 가 없다). 빈 이름이면 표시 이름을 삭제한다."""
+    return consumers.put(db, user, body.server, body.token_id, body.name)
 
 
 @router.get("/overview", response_model=RelayOverview)

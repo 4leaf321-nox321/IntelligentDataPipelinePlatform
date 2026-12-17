@@ -18,6 +18,7 @@ import { NODE_TYPES } from '@/modules/relay/FlowNodes'
 import type { ColumnFlowNode, RelayFlowNode } from '@/modules/relay/FlowNodes'
 import { edgeWeight } from '@/modules/relay/graph'
 import type { FlowEdge, RelayGraph } from '@/modules/relay/graph'
+import { isRenamable } from '@/modules/relay/api'
 import type { MapNode } from '@/modules/relay/api'
 import { foldOf } from '@/modules/relay/fold'
 import { HEADER_OFFSET, NODE_WIDTH, columnHeaders, edgeWidth, layout, nodeHeight } from '@/modules/relay/layout'
@@ -96,13 +97,16 @@ export function RelayFlow({
   graph,
   visible,
   onNodeClick,
+  canRename = false,
 }: {
   graph: RelayGraph
   /**
-   * 노드를 클릭했을 때 — 원천 시스템 · 대상의 초점 보기, 「타입 N개」 의 펼치기 · 접기. 파이프라인은
-   * 노드 안의 링크로 간다.
+   * 노드를 클릭했을 때 — 원천 시스템 · 대상의 초점 보기, 「타입 N개」 의 펼치기 · 접기, 후속 수신처의
+   * 표시 이름 변경. 파이프라인은 노드 안의 링크로 간다.
    */
   onNodeClick?: (node: MapNode) => void
+  /** 후속 수신처를 눌러 표시 이름을 바꿀 수 있나(시스템 관리자) — 마디가 눌리는 모양을 한다. */
+  canRename?: boolean
   /** 거르기에 남은 마디 — null 이면 전부. */
   visible: Set<string> | null
 }) {
@@ -117,7 +121,7 @@ export function RelayFlow({
       id: one.id,
       type: 'relay',
       position: placed.get(one.id) ?? { x: 0, y: 0 },
-      data: { node: one, sent: sent.get(one.id) },
+      data: { node: one, sent: sent.get(one.id), renamable: canRename && isRenamable(one) },
       width: NODE_WIDTH,
       height: nodeHeight(one),
       draggable: false,
@@ -140,7 +144,7 @@ export function RelayFlow({
       nodes: [...titles, ...cards],
       edges: shownEdges.map((one) => toFlowEdge(one, graph, visible)),
     }
-  }, [graph, visible])
+  }, [graph, visible, canRename])
 
   return (
     <ReactFlow

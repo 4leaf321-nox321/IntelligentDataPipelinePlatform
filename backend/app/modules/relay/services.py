@@ -27,6 +27,7 @@ from sqlalchemy.orm import Session
 from app.config import BACKEND_DIR, get_settings
 from app.modules.accounts.models import User
 from app.modules.jobs.models import Job
+from app.modules.relay import consumers as consumer_names
 from app.modules.relay import guard
 from app.modules.relay import targets as target_status
 from app.modules.relay.schemas import (
@@ -515,6 +516,9 @@ def build_map(db: Session, *, probe: bool = False) -> RelayMap:
     # 대상의 상태는 타이머가 조회해 둔 값을 읽는다(`targets.py`) — 없거나 오래된 대상만 지금
     # 조회한다.
     checked = target_status.current(dict(targets.values()), probe_http, force=probe)
+    # 후속 수신처의 표시 이름 — 화면에서 붙인 것(`consumers.py`). 대상 SP 의 토큰
+    # 이름은 그대로다.
+    renamed = consumer_names.stored()
     for target_id, (server, _token) in targets.items():
         node = nodes[target_id]
         entry = checked.get(server) or {}
@@ -532,15 +536,25 @@ def build_map(db: Session, *, probe: bool = False) -> RelayMap:
             name = str(consumer.get("name") or "")
             if not name or name.startswith("datarelay"):
                 continue  # 자기 자신(relay 의 토큰)은 「그 너머」 가 아니다
-            downstream = _node_id("downstream", server, name)
+            # 토큰마다 한 칸 — 이름이 같은 두 토큰도 따로 선다(id 를 모르는 옛 저장값은
+            # 이름으로).
+            token_id = str(consumer.get("id") or "")
+            shown = (renamed.get(server) or {}).get(token_id, "") if token_id else ""
+            pulled = f"마지막 수신 {str(consumer.get('last_used_at') or '-')[:16]}"
+            downstream = _node_id("downstream", server, token_id or name)
             nodes.setdefault(
                 downstream,
                 MapNode(
                     id=downstream,
                     kind="downstream",
-                    label=name,
-                    sub=f"마지막 수신 {str(consumer.get('last_used_at') or '-')[:16]}",
-                    detail={"owner": consumer.get("owner")},
+                    label=shown or name,
+                    sub=f"토큰 '{name}' · {pulled}" if shown else pulled,
+                    detail={
+                        "owner": consumer.get("owner"),
+                        "server": server,
+                        "token_id": token_id,
+                        "token_name": name,
+                    },
                 ),
             )
             edges.append(MapEdge(source=target_id, target=downstream))

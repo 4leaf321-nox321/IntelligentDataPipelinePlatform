@@ -6,7 +6,8 @@
  *                                                                  └ (그 너머) 리포트 아카이브
  *   MES ─ GET /lots   ─ mes-lots   (실패)     ── 제조 데이터허브(닿지 않음) ─ lot
  *
- * plm-tasks 는 마지막 대조에서 대상과 3건 어긋났다(`detail.drift`).
+ * plm-tasks 는 마지막 대조에서 대상과 3건 어긋났다(`detail.drift`). 리포트 아카이브는 대상 SP 의 토큰
+ * `report-sync` 에 화면에서 붙인 표시 이름이다.
  */
 
 import type { MapEdge, MapNode, ReconcileReport, RelayMap } from '@/modules/relay/api'
@@ -77,7 +78,13 @@ export function sampleMap(): RelayMap {
       }),
       node({ id: 'target:mfg', kind: 'target', label: '제조 데이터허브', sub: 'http://mfg', status: 'unreachable', status_label: '연결 불가' }),
       node({ id: 'type:mfg:lot', kind: 'type', label: 'lot', sub: '제조 데이터허브' }),
-      node({ id: 'downstream:hub:report', kind: 'downstream', label: '리포트 아카이브', sub: '마지막 수신 2026-11-04T08:00' }),
+      node({
+        id: 'downstream:hub:report',
+        kind: 'downstream',
+        label: '리포트 아카이브',
+        sub: "토큰 'report-sync' · 마지막 수신 2026-11-04T08:00",
+        detail: { owner: '품질', server: 'http://hub', token_id: 'tok-report', token_name: 'report-sync' },
+      }),
     ],
     edges: [
       edge('system:plm', 'endpoint:tasks'),

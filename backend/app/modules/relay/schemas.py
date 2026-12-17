@@ -454,6 +454,26 @@ class AllowedHostsIn(BaseModel):
     """토큰(MCP)의 변경 — 사람이 대화에서 승인한 말(`approval.py`)."""
 
 
+class ConsumerNameIn(BaseModel):
+    """후속 수신처의 표시 이름(`consumers.py`) — 대상 SP 의 토큰 이름은 그대로다."""
+
+    server: str = Field(max_length=500)
+    """대상 SP 의 주소 — 정의의 `target.server` 그대로(지도 마디의 `detail.server`)."""
+    token_id: str = Field(max_length=64)
+    """대상 SP 가 준 토큰의 id(지도 마디의 `detail.token_id`)."""
+    name: str = Field(max_length=500)
+    """보일 이름 — 빈 문자열이면 표시 이름을 삭제하고 토큰 이름으로 표시한다."""
+
+
+class ConsumerNameOut(BaseModel):
+    server: str
+    token_id: str
+    token_name: str
+    """대상 SP 의 토큰 이름 — 대상 상태에 없는(폐기된) 토큰이면 빈 문자열."""
+    name: str
+    """지금의 표시 이름 — 빈 문자열이면 토큰 이름으로 표시한다."""
+
+
 class SecretUse(BaseModel):
     pipeline: str
     role: str
