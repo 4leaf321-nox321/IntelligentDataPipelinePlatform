@@ -183,22 +183,47 @@ class Submitter:
     def _child(self, job_id: str) -> dict[str, Any] | None:
         return self._probe(f"/api/jobs/{job_id}")
 
+    def cancel_apply(self, job_id: str) -> str:
+        """그 계획의 **대상 쪽 적용 작업을 취소한다** — 중계의 적용 작업이 취소될 때(작업
+        화면의 [취소]) 부른다. 중계는 기다리기만 멈추고 대상의 적용은 계속 돌아, 화면은
+        「취소됨」 인데 변경이 들어갔다(2026-12-13 점검). SP 의 묶음 적용은 끝에서 한 번
+        커밋하고 취소 요청을 묶음 사이에서 보아 롤백한다 — 대기 중이면 바로 끝난다.
+
+        돌려주는 것: `cancelled`(대상이 취소함) · `requested`(실행 중 — 대상이 다음 묶음에서
+        멈춘다) · `finished`(이미 끝남 — 들어갔으면 다음 확인이 기준으로 올린다) · `none`(적용
+        작업이 없음) · `unknown`(못 닿음)."""
+        plan = self._probe(f"/api/jobs/{job_id}")
+        if plan is None:
+            return "unknown"
+        child = str(plan.get("applied_by") or "")
+        if not child:
+            return "none"
+        status, answer = self._ask("POST", f"/api/jobs/{child}/cancel")
+        if status == 200 and isinstance(answer, dict):
+            return "cancelled" if answer.get("status") == "cancelled" else "requested"
+        return "finished" if status == 409 else "unknown"
+
     def _probe(self, path: str) -> dict[str, Any] | None:
         """묻기만 하는 GET — 오래 매달리지 않는다(`PROBE_SECONDS`). 못 닿거나 200 이 아니면
         None."""
+        status, answer = self._ask("GET", path)
+        return answer if status == 200 and isinstance(answer, dict) else None
+
+    def _ask(self, method: str, path: str) -> tuple[int, Any]:
+        """짧은 요청 하나(`PROBE_SECONDS`) — 못 닿으면 (0, None)."""
         headers = {"Authorization": f"Bearer {self.target.token}", "X-Client": "datarelay"}
         url = f"{self.target.server.rstrip('/')}{path}"
         pipeline = sp.pipeline
         try:
             if pipeline.SEND is pipeline._urllib_send:
                 status, answer = pipeline._urllib_send(
-                    "GET", url, headers, None, timeout=pipeline.PROBE_SECONDS
+                    method, url, headers, None, timeout=pipeline.PROBE_SECONDS
                 )
             else:
-                status, answer = pipeline.SEND("GET", url, headers, None)
+                status, answer = pipeline.SEND(method, url, headers, None)
         except (OSError, ValueError):
-            return None
-        return answer if status == 200 and isinstance(answer, dict) else None
+            return 0, None
+        return int(status), answer
 
     def apply(self, job_id: str) -> dict[str, Any]:
         """계획을 적용하고 끝날 때까지 본다 — 적용 작업의 결과. SP 의 적용 작업은 그 시점의

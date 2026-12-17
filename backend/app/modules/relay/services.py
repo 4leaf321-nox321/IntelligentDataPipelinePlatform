@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import re
 import uuid
@@ -45,6 +46,18 @@ from relay_core.describe import Described, describe, find
 from relay_core.schedule import Reconcile
 from relay_core.state import TREND, Workdir
 from relay_core.submit import LANDED, apply_status
+
+log = logging.getLogger(__name__)
+
+
+def skipped(failed: list[str] | None, slug: str, step: str, caught: BaseException) -> None:
+    """타이머의 한 바퀴에서 **파이프라인 하나의 문제로 나머지를 멈추지 않는다** — 그
+    파이프라인만 건너뛰고 로그 · `failed` 에 남긴다(2026-12-13 점검: 상태 파일 하나가 깨지면
+    모든 파이프라인의 실행 등록 · 지연 감시가 함께 멈췄다). 다음 틱에 다시 본다."""
+    log.error("타이머 %s: %s 건너뜀", step, slug, exc_info=caught)
+    if failed is not None:
+        failed.append(f"{slug}({step}: {str(caught)[:200] or type(caught).__name__})")
+
 
 #: 작업 종류 — `relay/jobs.py` 가 등록한다.
 RUN_KIND = "relay_run"
@@ -217,7 +230,7 @@ def settle_seen(db: Session, found: Described, env: Mapping[str, str] | None = N
     return note
 
 
-def settle_all(db: Session) -> list[str]:
+def settle_all(db: Session, failed: list[str] | None = None) -> list[str]:
     """**적용 대기 계획을 대상에서 적용했나 확인한다** — 5분 타이머(`scripts/relay_due.py`)가
     부른다. 적용된 계획의 slug 를 돌려준다.
 
@@ -225,7 +238,15 @@ def settle_all(db: Session) -> list[str]:
     (2026-11-24). 그래서 목록을 그리는 화면은 묻지 않고 이 타이머의 결과를 읽는다. 파이프라인
     하나를 보는 상세 · 출처 조회는 지금처럼 그 자리에서 묻는다."""
     env = secrets_env()
-    return [found.slug for found in catalog(db) if settle_seen(db, found, env)]
+    settled: list[str] = []
+    for found in catalog(db):
+        try:
+            if settle_seen(db, found, env):
+                settled.append(found.slug)
+        except Exception as caught:  # 하나의 문제로 나머지를 멈추지 않는다
+            db.rollback()  # 읽기만 했다 — 실패한 질의가 세션을 막지 않게
+            skipped(failed, found.slug, "적용 확인", caught)
+    return settled
 
 
 def target_version(server: str) -> str:
@@ -789,7 +810,9 @@ def maintenance(db: Session, viewer: User) -> list[extensions.MaintenanceItem]:
     return [one for one in items if one.count]
 
 
-def enqueue_due(db: Session, now: datetime | None = None) -> list[str]:
+def enqueue_due(
+    db: Session, now: datetime | None = None, failed: list[str] | None = None
+) -> list[str]:
     """**차례가 된 파이프라인을 작업으로 넣는다** — 타이머(`scripts/relay_due.py`, 5분마다)가
     부른다.
 
@@ -809,31 +832,48 @@ def enqueue_due(db: Session, now: datetime | None = None) -> list[str]:
     for found in catalog(db):
         if found.draft or found.problems:
             continue
-        if found.schedule and not (read_state(found.slug) or {}).get("stopped"):
-            jobs = recent_jobs(db, found.slug, limit=5, kinds=(RUN_KIND,))
-            last = jobs[0].created_at.astimezone(moment.tzinfo) if jobs else None
-            busy = any(one.status in ("queued", "running") for one in jobs)
-            if not busy and due(found.schedule, last, moment):
-                job_services.enqueue(
-                    db,
-                    kind=RUN_KIND,
-                    params={"slug": found.slug, "by": "timer"},
-                    user=None,
-                    workspace_id=None,
-                )
-                queued.append(found.slug)
-        # **적용보다 뒤에** — 이 틱에 실행을 넣었으면 대조는 그 실행(과 자동 적용)이 끝난 뒤의
-        # 틱으로 미룬다.
-        if found.slug not in queued and reconcile_due(db, found, moment):
-            job_services.enqueue(
+        added: list[str] = []
+        try:
+            # 파이프라인마다 저장점 — 하나가 실패해도 앞에서 넣은 작업 · 자문 잠금은 그대로다.
+            with db.begin_nested():
+                added = _enqueue_one(db, found, moment, job_services.enqueue, due)
+        except Exception as caught:  # 하나의 문제로 나머지를 멈추지 않는다
+            skipped(failed, found.slug, "실행 등록", caught)
+            continue
+        queued += added
+    db.commit()
+    return queued
+
+
+def _enqueue_one(
+    db: Session, found: Described, moment: datetime, enqueue: Any, due: Any
+) -> list[str]:
+    """파이프라인 하나 — 실행 차례면 실행을, 아니면 대조 차례면 대조를 넣는다."""
+    queued: list[str] = []
+    if found.schedule and not (read_state(found.slug) or {}).get("stopped"):
+        jobs = recent_jobs(db, found.slug, limit=5, kinds=(RUN_KIND,))
+        last = jobs[0].created_at.astimezone(moment.tzinfo) if jobs else None
+        running = any(one.status in ("queued", "running") for one in jobs)
+        if not running and due(found.schedule, last, moment):
+            enqueue(
                 db,
-                kind=RECONCILE_KIND,
+                kind=RUN_KIND,
                 params={"slug": found.slug, "by": "timer"},
                 user=None,
                 workspace_id=None,
             )
-            queued.append(f"{found.slug}(대조)")
-    db.commit()
+            queued.append(found.slug)
+    # **적용보다 뒤에** — 이 틱에 실행을 넣었으면 대조는 그 실행(과 자동 적용)이 끝난 뒤의
+    # 틱으로 미룬다.
+    if not queued and reconcile_due(db, found, moment):
+        enqueue(
+            db,
+            kind=RECONCILE_KIND,
+            params={"slug": found.slug, "by": "timer"},
+            user=None,
+            workspace_id=None,
+        )
+        queued.append(f"{found.slug}(대조)")
     return queued
 
 

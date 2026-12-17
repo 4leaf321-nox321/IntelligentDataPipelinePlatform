@@ -78,6 +78,39 @@ def test_받는_자리는_비밀이_맞을_때만_받을_함에_쌓는다(
     assert json.loads(one.read_text(encoding="utf-8"))[0]["LotId"] == "L1"
 
 
+def test_길이를_안_적은_본문도_상한까지만_읽고_비밀부터_본다(
+    client: TestClient, registry: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """chunked 로 보내면 `Content-Length` 가 없다 — 읽으면서 세어 넘는 순간 그만둔다. 비밀이
+    틀린 요청은 본문을 읽기 전에 돌려보낸다."""
+    from app.modules.relay import inbound
+
+    slug = _push(registry, monkeypatch)
+    url = f"/api/relay/inbound/{slug}"
+    monkeypatch.setattr(inbound, "MAX_BYTES", 1000)
+
+    def chunks(total: int) -> Any:
+        for _ in range(total // 100):
+            yield b" " * 100
+
+    big = client.post(
+        url, content=chunks(5000), headers={"X-Relay-Token": "push-s3cret-value"}
+    )
+    assert big.status_code == 413, big.text
+    assert big.json()["error"]["code"].endswith("RELAY-0032")
+
+    stranger = client.post(url, content=chunks(5000), headers={"X-Relay-Token": "nope"})
+    assert stranger.status_code == 401
+
+    small = json.dumps(_lots(1)).encode()
+    fine = client.post(
+        url,
+        content=iter([small[:10], small[10:]]),
+        headers={"X-Relay-Token": "push-s3cret-value"},
+    )
+    assert fine.status_code == 202, fine.text
+
+
 def test_실행은_받을_함을_미러에_넣은_뒤에만_지운다(
     client: TestClient, registry: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

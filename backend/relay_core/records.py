@@ -9,8 +9,9 @@ from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
-from typing import overload
+from typing import Any, overload
 
 
 @dataclass(frozen=True)
@@ -26,6 +27,32 @@ class SourceRecord:
     values: Mapping[str, str] = field(default_factory=dict)
     updated_at: str | None = None
     deleted: bool = False
+
+
+def _moment(text: str) -> tuple[str, Any] | None:
+    """변경 시각을 견줄 수 있는 꼴로 — 숫자(에포크 · 판 번호)나 ISO 시각. 못 읽으면 None."""
+    value = text.strip()
+    if value.isdigit():
+        return "number", int(value)
+    try:
+        moment = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return ("aware" if moment.tzinfo is not None else "naive"), moment
+
+
+def older(given: str | None, current: str | None) -> bool:
+    """`given` 이 이미 반영한 변경(`current`)보다 **옛것인가** — 둘 다 같은 꼴로 읽힐 때만 참.
+
+    같은 키의 갱신이 여러 파티션(Kafka)이나 늦게 도착한 묶음으로 오면 받은 차례가 일어난
+    차례가 아니다. 그대로 덮으면 옛 갱신이 새 갱신을 이긴다(2026-12-13 점검). 견줄 수 없으면
+    (한쪽이 비었거나 꼴이 다르면) 받은 차례를 따른다."""
+    if not given or not current:
+        return False
+    new, old = _moment(given), _moment(current)
+    if new is None or old is None or new[0] != old[0]:
+        return False
+    return bool(new[1] < old[1])
 
 
 #: 받은 행을 메모리에 두는 상한 — 넘으면 키 차례로 정렬해 디스크에 쓴다(`Records`).

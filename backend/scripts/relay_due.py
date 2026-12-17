@@ -8,8 +8,11 @@
 
 from __future__ import annotations
 
+import logging
 import sys
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any, TypeVar
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -18,19 +21,43 @@ from app.database import SessionLocal
 from app.modules.relay import alerts, digest, services, targets
 from app.modules.relay import jobs as _jobs  # noqa: F401 — 작업 종류 등록
 
+log = logging.getLogger("relay_due")
+T = TypeVar("T")
+
 
 def main() -> int:
+    """**단계마다 따로** — 한 단계(대상 조회가 막힘 · 요약 전송 실패)가 뒤 단계(실행 등록 ·
+    지연 감시)를 멈추지 않는다. 단계 안에서도 파이프라인 하나의 문제는 그 파이프라인만
+    건너뛴다(`services.skipped`). 건너뛴 것이 있으면 종료 코드 1 — 타이머 유닛이 실패로
+    남는다."""
+    failed: list[str] = []
     with SessionLocal() as db:
+
+        def step(name: str, fn: Callable[[], T], empty: T) -> T:
+            try:
+                out = fn()
+                db.commit()
+                return out
+            except Exception as caught:  # 단계 하나가 나머지를 멈추지 않게
+                db.rollback()
+                log.error("타이머 단계 실패: %s", name, exc_info=caught)
+                failed.append(f"{name}: {str(caught)[:200] or type(caught).__name__}")
+                return empty
+
         # 대상 SP 상태를 조회해 둔다 — 지도 · 목록 · 요약은 이 저장값을 읽는다(`targets.py`).
         # 조회는 트랜잭션 밖의 HTTP 라 먼저, 따로 한다.
-        checked = targets.refresh(targets.known(db), services.probe_http)
-        db.rollback()
+        nothing: list[str] = []
+        unknown: dict[str, dict[str, Any]] = {}
+        checked = step(
+            "대상 조회",
+            lambda: targets.refresh(targets.known(db), services.probe_http),
+            unknown,
+        )
         # SP 화면에서 적용한 계획을 알아챈다 — 지도 · 홈은 묻지 않고 이 결과를 읽는다.
-        settled = services.settle_all(db)
-        queued = services.enqueue_due(db)
-        late = alerts.watch_late(db)
-        summary = digest.send_if_due(db)
-        db.commit()
+        settled = step("적용 확인", lambda: services.settle_all(db, failed), nothing)
+        queued = step("실행 등록", lambda: services.enqueue_due(db, failed=failed), nothing)
+        late = step("지연 감시", lambda: alerts.watch_late(db, failed=failed), nothing)
+        summary = step("일일 요약", lambda: digest.send_if_due(db), None)
     down = [server for server, one in checked.items() if not one.get("reachable")]
     print(f"대상 조회: {len(checked)}개" + (f"(연결 불가: {', '.join(down)})" if down else ""))
     if settled:
@@ -40,6 +67,9 @@ def main() -> int:
         print("지연 상태 변경: " + ", ".join(late))
     if summary is not None:
         print(f"일일 요약: 확인 필요 {summary}건" + ("" if summary else "(전송하지 않음)"))
+    if failed:
+        print("건너뜀(다음 확인에서 다시 시도): " + "; ".join(failed))
+        return 1
     return 0
 
 

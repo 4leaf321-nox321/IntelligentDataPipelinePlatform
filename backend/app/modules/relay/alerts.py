@@ -162,7 +162,9 @@ def _seen(db: Session, slug: str) -> dict[str, str]:
     return {**GOOD, **(json.loads(file.read_text(encoding="utf-8")) if file.is_file() else {})}
 
 
-def watch_late(db: Session, now: datetime | None = None) -> list[str]:
+def watch_late(
+    db: Session, now: datetime | None = None, failed: list[str] | None = None
+) -> list[str]:
     """일정 타이머(`scripts/relay_due.py`)가 부른다 — 지연 갈래가 바뀐 파이프라인에 알린다.
     알린 slug 를 돌려준다. **부르는 쪽이 커밋한다.**
 
@@ -170,15 +172,20 @@ def watch_late(db: Session, now: datetime | None = None) -> list[str]:
     워커가 멈추면 실행 주기가 있는 파이프라인이 한꺼번에 지연된다."""
     changed: list[tuple[str, str, str]] = []
     for found in services.catalog(db):
-        reason = services.lateness(db, found, now)
-        state = "late" if reason else "ok"
-        seen = _seen(db, found.slug)
-        if seen.get("late") == state:
+        try:
+            with db.begin_nested():  # 하나의 실패한 질의가 세션을 막지 않게
+                reason = services.lateness(db, found, now)
+                state = "late" if reason else "ok"
+                seen = _seen(db, found.slug)
+                if seen.get("late") == state:
+                    continue
+                Workdir(get_settings().relay_work_dir, found.slug).write_json(
+                    FILE, {**seen, "late": state}
+                )
+        except Exception as caught:  # 하나의 문제로 나머지를 멈추지 않는다
+            services.skipped(failed, found.slug, "지연 감시", caught)
             continue
         changed.append((found.slug, state, reason))
-        Workdir(get_settings().relay_work_dir, found.slug).write_json(
-            FILE, {**seen, "late": state}
-        )
     for state in ("late", "ok"):
         slugs = [slug for slug, one, _reason in changed if one == state]
         if len(slugs) >= GROUP_AT:

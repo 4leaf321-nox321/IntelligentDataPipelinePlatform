@@ -23,7 +23,7 @@ from typing import Any
 
 from relay_core.adapters.base import Fetched
 from relay_core.intake import Tally
-from relay_core.records import Records, SourceRecord
+from relay_core.records import Records, SourceRecord, older
 
 
 @dataclass(frozen=True)
@@ -45,12 +45,19 @@ class Mirror:
 
     def apply(self, fetched: Fetched) -> Applied:
         """받은 것을 반영한다. 지운 표시는 빼고, **전량이고 끝까지 받았으면** 이번에 안 온 것도
-        뺀다(부재 대조). 증분(`since`)이면 안 온 것은 그대로 둔다 — 안 바뀐 것이다."""
+        뺀다(부재 대조). 증분(`since`)이면 안 온 것은 그대로 둔다 — 안 바뀐 것이다. 증분에서는
+        이미 반영한 것보다 옛 변경(`records.older`)을 버린다 — `Merge` 와 같다."""
         added = changed = unchanged = removed = 0
         seen: set[str] = set()
+        whole = fetched.full and fetched.complete
+        latest: dict[str, str | None] = {}
         for one in fetched.records:
             seen.add(one.key)
             before = self._rows.get(one.key)
+            at = latest.get(one.key, before.updated_at if before is not None else None)
+            if not whole and older(one.updated_at, at):
+                continue
+            latest[one.key] = one.updated_at or at
             if one.deleted:
                 if before is not None:
                     del self._rows[one.key]
@@ -63,7 +70,6 @@ class Mirror:
             else:
                 unchanged += 1
             self._rows[one.key] = one
-        whole = fetched.full and fetched.complete
         covers = fetched.covers if fetched.complete else None
         if whole or covers is not None:
             for key in [key for key in self._rows if key not in seen]:
@@ -155,6 +161,8 @@ class Merge:
                 self.tally.received += 1
                 self.tally.filled.update(c for c, v in one.values.items() if _has(v))
         self.added = self.changed = self.unchanged = self.removed = 0
+        self.stale = 0
+        """이미 반영한 것보다 옛 변경이라 버린 수(증분만 — `records.older`)."""
         self.count = 0
         """새 미러의 행 수."""
 
@@ -191,7 +199,14 @@ class Merge:
     def _fold(
         self, before: SourceRecord | None, incoming: list[SourceRecord]
     ) -> SourceRecord | None:
+        # 그 키에 이미 반영한 변경의 시각 — 지운 것도 센다(지운 뒤 늦게 온 옛 갱신이 되살리지
+        # 않게). **전량이면 보지 않는다** — 원천의 지금이 정본이다(백업에서 되돌린 값도).
+        at = before.updated_at if before is not None else None
         for one in incoming:
+            if not self._full and older(one.updated_at, at):
+                self.stale += 1
+                continue
+            at = one.updated_at or at
             if one.deleted:
                 if before is not None:
                     self.removed += 1

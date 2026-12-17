@@ -44,7 +44,7 @@ from sqlalchemy.orm import Session
 from app.config import Settings, get_settings
 from app.modules.accounts import services as accounts_services
 from app.modules.accounts.models import User
-from app.modules.auth import delegation
+from app.modules.auth import delegation, security
 from app.modules.auth import services as auth_services
 from app.modules.auth.models import PortalLaunchJti
 from app.modules.auth.schemas import PortalStatusOut
@@ -360,6 +360,38 @@ def _request_signup(db: Session, *, login_id: str, name: str, sub: str) -> NoRet
     raise PortalLoginError(PENDING, f"가입 신청(승인 대기) — {login_id}")
 
 
+def _claim_pending(db: Session, user: User, *, matched_by: str, sub: str) -> None:
+    """포털이 보증한 사람이 **화면에서 가입 신청된 계정**에 맞았다 — 그 신청의 비밀번호를
+    지운다.
+
+    화면의 가입 신청은 아이디(메일 주소)가 신청한 사람의 것인지 확인하지 않는다. 남이 먼저
+    `그사람@회사` 로 신청해 두면, 그 사람이 포털로 들어와 승인 대기가 되고 관리자는 그 사람의
+    신청으로 알고 승인한다 — 그러면 먼저 신청한 사람이 정한 비밀번호로도 그 계정에 들어온다.
+    포털로 맞은 순간 이 계정의 주인은 포털이 보증한 사람이므로, 아무도 보증하지 않은
+    비밀번호는 버린다. 본인이 화면에서 신청하고 포털로도 들어온 경우라면 승인 뒤 포털로
+    들어오거나, 관리자의 「비밀번호 초기화」 로 다시 받는다.
+    """
+    if user.password_hash.startswith(security.UNUSABLE_PASSWORD_PREFIX):
+        return
+    user.password_hash = security.unusable_password()
+    audit.record(
+        db,
+        action=audit.ACCOUNT_PORTAL_CLAIMED,
+        actor=user,
+        target_table="users",
+        target_id=user.id,
+        target_label=user.email,
+        changes={"password": "cleared", "matched_by": matched_by, "sub": sub},
+    )
+    db.commit()
+    logger.warning(
+        "포털 로그인: 화면에서 가입 신청된 승인 대기 계정 %s 에 포털 신원(%s)이 맞아 신청의 "
+        "비밀번호를 지웠다",
+        user.email,
+        matched_by,
+    )
+
+
 def sign_in(db: Session, token: str, user_agent: str | None) -> tuple[User, str, int, str]:
     """launch 토큰으로 로그인한다 — (사람, access, access 수명(초), refresh 평문). 아니면
     `PortalLoginError`. 콜백(브라우저의 폼)은 refresh 만 쿠키로 심고, 교환(화면의 요청)은
@@ -397,6 +429,7 @@ def sign_in(db: Session, token: str, user_agent: str | None) -> tuple[User, str,
     if user.deleted_at is not None:
         raise PortalLoginError(DELETED, f"삭제된 계정 — {user.email}")
     if user.status == "pending":
+        _claim_pending(db, user, matched_by=matched_by, sub=sub)
         raise PortalLoginError(PENDING, f"승인 대기 중 — {user.email}")
     if user.status != "active":
         raise PortalLoginError(SUSPENDED, f"정지된 계정({user.status}) — {user.email}")

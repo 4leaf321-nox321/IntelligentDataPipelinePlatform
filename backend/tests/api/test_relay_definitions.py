@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import copy
+import json
 import uuid
 from pathlib import Path
 from typing import Any
@@ -114,6 +115,54 @@ def test_탐색은_울타리_안만_닿는다(client: TestClient, admin: Signed,
     assert own.status_code == 403 and _code(own).endswith("RELAY-0013")
     leaked = refused({"kind": "rest", "base_url": "http://u:pw@127.0.0.1:9", "path": "/x"})
     assert leaked.status_code == 422
+
+
+def test_탐색_결과의_비밀은_AI_에게_가기_전에_가린다(
+    client: TestClient, admin: Signed, drop: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """원천의 행에 비밀 같은 칸이 있거나, 우리가 실은 비밀을 원천이 되돌려 찍었을 때."""
+    monkeypatch.setenv("RELAY_TEST_ECHO_TOKEN", "echoed-secret-value-42")
+    (drop / "users.json").write_text(
+        json.dumps(
+            [
+                {
+                    "id": "U1",
+                    "name": "사용자",
+                    "password": "hash-of-pw",
+                    "accessToken": 12345678,
+                    "profile": {"api_key": "inner-key-1"},
+                    "note": "Bearer abcdefghijklmnop",
+                    "link": "https://x.test/a?api_key=k123456&page=2",
+                    "echo": "got echoed-secret-value-42 back",
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+    found = client.post(
+        "/api/relay/discover",
+        json={
+            "adapter": {
+                "kind": "file",
+                "location": str(drop / "users.json"),
+                # 파일 원천은 인증을 쓰지 않지만 정의가 푸는 비밀로 센다.
+                "auth": {"kind": "bearer", "token_env": "RELAY_TEST_ECHO_TOKEN"},
+            }
+        },
+        headers=_pat(client, admin),
+    )
+    assert found.status_code == 200, found.text
+    body = found.json()["found"]
+    samples = {one["path"]: one["sample"] for one in body["paths"]}
+    assert samples["id"] == "U1" and samples["name"] == "사용자"
+    for path in ("password", "accessToken", "profile.api_key"):
+        assert samples[path] == "***", path
+    assert samples["note"] == "Bearer ***"
+    assert samples["link"] == "https://x.test/a?api_key=***&page=2"
+    assert samples["echo"] == "got *** back"
+    # 열 이름 → 자리 표는 그대로 — 열로 고를지는 사람이 정한다.
+    assert body["columns"]["PASSWORD"] == "password"
+    assert "echoed-secret-value-42" not in found.text and "hash-of-pw" not in found.text
 
 
 def test_새_파이프라인은_초안으로_서고_토큰은_시험까지만(

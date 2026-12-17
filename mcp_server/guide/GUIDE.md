@@ -207,6 +207,7 @@ AI의 역할은 **레시피(`sp-table/1`)와 파이프라인 정의(`relay-pipel
    | Kafka 인증 | `"auth": {"kind": "sasl", "mechanism": "SCRAM-SHA-512", "user": "svc_relay", "token_env": …}, "tls": true`. `mechanism`은 PLAIN, SCRAM-SHA-256, SCRAM-SHA-512. OAuth2는 `"kind": "oauth2"`(OAUTHBEARER: `token_url`, `user`, `token_env`, `scope`). 인증서만이면 `"kind": "none"`에 `cert`(TLS가 자동으로 사용됩니다). Kerberos(GSSAPI)는 지원하지 않습니다 |
    | Kafka Avro | `"format": "avro"`, `"schema_registry": {"url": "https://registry:8081", "auth": {"kind": "basic", "user": …, "token_env": …}}`. 레지스트리의 Confluent 형식(첫 1바이트 0, 스키마 번호)만 지원합니다 |
    | Kafka: 메시지 키가 식별자, 삭제는 삭제 메시지 | `"key": "_kafka.key"`. 값이 빈 메시지(tombstone)를 해당 키의 삭제로 처리합니다. 항목마다 `_kafka.key`, `_kafka.partition`, `_kafka.offset`, `_kafka.timestamp`가 추가됩니다(열로도 읽을 수 있습니다) |
+   | Kafka: 같은 키의 갱신이 여러 파티션으로 옴 | `"updated_at": "<원천이 메시지에 싣는 변경 시각 칸>"`. 이미 반영한 것보다 오래된 변경은 버려서, 늦게 도착한 옛 갱신이 새 갱신을 덮지 않습니다. 토픽을 엔티티 키로 나누지 않았으면 적습니다. `_kafka.timestamp`는 보낸 쪽의 시계라 권하지 않습니다 |
    | SFTP | `"location": "sftp://서버/폴더/lots-*.csv"`, `"host_key": "SHA256:…"`, 계정은 `auth.user`, `auth.token_env`. **지문을 모르면 적지 않고** 테스트합니다. 서버가 제시한 지문이 `problems`에 표시됩니다. 그 지문은 **사람이 서버 담당자와 확인한 후** 적게 합니다(AI가 그대로 옮겨 적지 않습니다) |
 
    레시피에 없는 값 변환은 정의의 **계산 필드**(`computed`, 최상위 항목)로 합니다. 여러 열 결합
@@ -283,6 +284,10 @@ AI의 역할은 **레시피(`sp-table/1`)와 파이프라인 정의(`relay-pipel
   폴더(`RELAY_FILE_ROOTS`)입니다. **사용 중인 정의가 사용하는 인증 정보는 해당 역할과 주소에만** 전송됩니다. 대상
   SP의 토큰을 원천 인증에 사용하거나 다른 주소로 전송하면 거부됩니다(`RELAY-0021`). 새 시스템에는 새 환경 변수
   이름을 적습니다. 403이면 사유를 사람에게 그대로 전달합니다. 우회 경로를 찾지 않습니다.
+- 탐색과 테스트 결과의 보기 값 중 **비밀로 보이는 값은 `***`로 가려져** 옵니다. 이름이 비밀 같은 필드(`password`,
+  `api_key`, `accessToken` 등)의 값, 원천이 되돌려 준 인증 정보, 주소 안의 비밀번호와 `Bearer …`, 쿼리의 키, JWT입니다.
+  필드의 위치와 이름은 그대로 옵니다. 가려진 값을 알아내려 하지 않고, 그 필드를 `columns`에 넣을지는 사람에게
+  묻습니다.
 - XML 원천은 **조회만** 합니다. GET 또는 SOAP 봉투(`envelope`)를 담은 POST만 허용합니다. 다른 방식, 봉투 없는
   POST, `soap_action`만 적은 설정은 거부됩니다. 숫자 항목(`timeout` 1–300초, `retries` 1–10, `page_size`,
   `max_pages`)에는 범위가 있습니다.

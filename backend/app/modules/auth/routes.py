@@ -83,7 +83,8 @@ def login(
     response: Response,
     db: Session = Depends(get_db),
 ) -> LoginResponse:
-    user = services.authenticate(db, str(payload.email), payload.password)
+    address = request.client.host if request.client else None
+    user = services.authenticate(db, str(payload.email), payload.password, address)
     access, expires_in, refresh_raw = services.issue_session(
         db, user, request.headers.get("user-agent")
     )

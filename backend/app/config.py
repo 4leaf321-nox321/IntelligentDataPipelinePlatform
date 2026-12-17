@@ -67,7 +67,12 @@ class Settings(BaseSettings):
     시험은 이 이름에서 `_test` 를 파생해 쓴다(tests/conftest.py) — 접속 정보를 두 곳에
     적으면 한쪽만 고쳐지고, 그때 시험이 어느 DB 에서 도는지 모른다."""
 
-    host: str = "0.0.0.0"
+    host: str = ""
+    """API 서버가 열릴 주소. **비우면 운영은 `0.0.0.0`, 그 밖은 `127.0.0.1`** — 개발 PC 가
+    공인 IP 에 바로 붙어 있으면 모든 주소에 연 개발 서버가 인터넷에 그대로 열린다(2026-12-12,
+    다른 프로젝트의 개발 서버로 이 PC 가 악성 코드에 감염됐다). 같은 망의 다른 PC 에서 개발
+    서버를 봐야 하면 그때만 적는다. 운영 `.env` 는 `HOST=0.0.0.0` 을 적는다(이중화 nginx 가
+    다른 서버에서 붙는다)."""
     port: int = 8080
     public_path: str = ""
     """브라우저가 보는 **주소 접두어** — 여러 플랫폼이 한 호스트명에 경로로 붙을 때
@@ -439,6 +444,8 @@ class Settings(BaseSettings):
             )
         if not self.refresh_cookie_name:
             self.refresh_cookie_name = f"{self.app_slug}_refresh"
+        if not self.host.strip():
+            self.host = "0.0.0.0" if self.app_env == "production" else "127.0.0.1"
         if not self.portal_audience.strip():
             self.portal_audience = self.app_slug
         if not self.portal_issuer.strip():
@@ -492,6 +499,13 @@ class Settings(BaseSettings):
     login_delay_max_seconds: int = 30
     login_failure_window_minutes: int = 15
     """이 시간 안의 실패만 센다. 지나면 처음부터."""
+    login_address_failures: int = 50
+    """한 주소(원격 IP)에서 `LOGIN_FAILURE_WINDOW_MINUTES` 안에 로그인 실패가 이만큼 쌓이면
+    상한 아래로 내려갈 때까지 그 주소의 로그인을 받지 않는다(429, 비밀번호를 견주지 않는다).
+    계정마다 늦추는 것은 여러 계정에 한 번씩 넣어 보는 시도를 못 막는다. 워커 프로세스마다
+    따로 센다(`UVICORN_WORKERS` 배). 프록시 뒤에서 `TRUST_PROXY` 를 안 켜면 모두 프록시
+    주소로 보여 한 사람의 시도가 모두를 막는다 — 그때는 켜거나 0 으로 끈다. 0 이면 보지
+    않는다."""
 
     cors_origins: list[str] = Field(
         default_factory=lambda: ["http://localhost:5250", "http://127.0.0.1:5250"]

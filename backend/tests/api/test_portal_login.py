@@ -564,6 +564,56 @@ def test_이미_신청_중이면_같은_말을_하고_둘로_만들지_않는다
     assert len(db.scalars(select(User).where(User.email == email)).all()) == 1
 
 
+def test_남이_먼저_신청한_계정에_포털이_맞으면_그_비밀번호를_지운다(
+    browser: TestClient,
+    client: TestClient,
+    fake_portal: FakePortal,
+    admin: Signed,
+    db: Session,
+    workspace: Workspace,
+) -> None:
+    """화면의 가입 신청은 아이디가 신청한 사람의 메일인지 확인하지 않는다. 남이 먼저 신청해
+    두고 그 사람이 포털로 들어와 승인되면, 먼저 신청한 사람의 비밀번호가 살아 있었다."""
+    email = f"claimed-{uuid.uuid4().hex[:8]}@corp.test"
+    early = client.post(
+        "/api/accounts/signup",
+        json={
+            "email": email,
+            "password": "someone-else-1",
+            "display_name": "먼저 신청한 사람",
+            "workspace_slug": workspace.slug,
+        },
+    )
+    assert early.status_code == 201, early.text
+
+    assert _reason(_arrive(browser, fake_portal.mint(email))) == portal.PENDING
+    db.expire_all()
+    made = db.scalar(select(User).where(User.email == email))
+    assert made is not None and made.status == "pending"
+    assert made.password_hash.startswith(security.UNUSABLE_PASSWORD_PREFIX)
+    entry = db.scalar(
+        select(AuditEntry).where(
+            AuditEntry.action == "account.portal_claimed", AuditEntry.target_id == made.id
+        )
+    )
+    assert entry is not None and entry.changes["matched_by"] == "email"
+
+    # 다시 들어와도 기록을 또 남기지 않는다(지울 비밀번호가 없다).
+    assert _reason(_arrive(browser, fake_portal.mint(email))) == portal.PENDING
+    claimed = db.scalars(
+        select(AuditEntry).where(
+            AuditEntry.action == "account.portal_claimed", AuditEntry.target_id == made.id
+        )
+    ).all()
+    assert len(claimed) == 1
+
+    approved = client.post(f"/api/accounts/{made.id}/approve", json={}, headers=admin.headers)
+    assert approved.status_code == 200, approved.text
+    tried = client.post("/api/auth/login", json={"email": email, "password": "someone-else-1"})
+    assert tried.status_code == 401
+    assert _arrive(browser, fake_portal.mint(email)).headers["location"] == "/"
+
+
 def test_승인하면_부서를_골라_주고_그다음부터_포털로_들어온다(
     browser: TestClient,
     client: TestClient,

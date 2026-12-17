@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -24,7 +25,15 @@ import httpx
 from lxml import etree
 
 from relay_core.adapters.base import Fetched
-from relay_core.adapters.rest import KEY_JOIN, Auth, SourceError, key_paths, scrub, truthy
+from relay_core.adapters.rest import (
+    KEY_JOIN,
+    Auth,
+    SourceError,
+    SourceRefused,
+    key_paths,
+    scrub,
+    truthy,
+)
 from relay_core.records import Records, SourceRecord
 
 _PARSER = etree.XMLParser(
@@ -157,7 +166,7 @@ class XmlAdapter:
                     return self._parse(got.content)
                 last = f"{got.status_code} {scrub(got.text[:2000], secret, hidden)[:300]}"
                 if got.status_code < 500 and got.status_code != 429:
-                    raise SourceError(f"원천이 요청을 거부했습니다({source.url}): {last}")
+                    raise SourceRefused(f"원천이 요청을 거부했습니다({source.url}): {last}")
             self._sleep(min(2**attempt, 10))
         raise SourceError(
             f"원천 요청이 {source.retries}회 모두 실패했습니다({source.url}): {last}"
@@ -212,15 +221,29 @@ class XmlAdapter:
         source = self.source
         records = Records()
         page = source.start_page
-        for _ in range(source.max_pages):
-            rows = self._rows(self._request(since, page))
+        # 짧은 첫 쪽은 다음 쪽을 한 번 더 묻는다 — REST 어댑터(`rest.fetch`)와 같은 까닭.
+        size, probing, first_page = source.page_size, False, b""
+        for number in range(source.max_pages):
+            try:
+                rows = self._rows(self._request(since, page))
+            except SourceRefused:
+                if probing:
+                    break  # 마지막 쪽 뒤를 4xx 로 거절하는 원천 — 첫 쪽이 전부였다
+                raise
+            if probing and _page_mark(rows) == first_page:
+                break  # 쪽 번호를 무시하고 같은 목록을 다시 주는 원천
+            probing = False
             for row in rows:
                 one = self._record(row)
                 records.append(one)
             if limit and len(records) >= limit:
                 return Fetched(records=records[:limit], complete=False)
-            if source.paging != "page" or len(rows) < source.page_size:
+            if source.paging != "page":
                 break
+            if len(rows) < size:
+                if number > 0 or not rows:
+                    break
+                size, probing, first_page = len(rows), True, _page_mark(rows)
             page += 1
         else:
             raise SourceError(f"페이지가 {source.max_pages}개를 초과했습니다.")
@@ -274,3 +297,8 @@ class XmlAdapter:
             "paths": [{"path": path, "sample": sample} for path, sample in paths.items()],
             "columns": {label(path): path for path in paths},
         }
+
+
+def _page_mark(rows: list[Any]) -> bytes:
+    """한 쪽의 지문 — 쪽 번호를 무시하고 같은 목록을 다시 주는 원천을 알아본다."""
+    return hashlib.sha256(b"".join(etree.tostring(one) for one in rows)).digest()

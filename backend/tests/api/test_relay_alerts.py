@@ -253,3 +253,37 @@ def test_적용할_계획이_생길_때_한_번_알리고_적용되면_조용하
         )
     ).first()
     assert first == "계획: 생성 2 · 변경 1 · 삭제 0"  # 무엇이 바뀌는지 — 대상 요약이 아니라
+
+
+def test_워커가_거듭_죽어_실패로_끝낸_실행도_알린다(
+    registry: Any, db: Session, admin: Signed
+) -> None:
+    """되살리기(`recover_stale`)가 시도를 다 써 「실패」 로 끝낸 작업은 워커가 결과를 적지 않아
+    뒤처리(`Kind.after`)가 불리지 않았다 — 타이머의 실행이 아무 말 없이 실패로 남았다
+    (2026-12-13 점검)."""
+    from datetime import UTC, datetime, timedelta
+
+    from app.config import get_settings
+    from app.modules.jobs import services as job_services
+    from app.modules.jobs.models import Job
+
+    slug = _slug()
+    _definition(registry, slug)
+    job = job_services.enqueue(
+        db,
+        kind=services.RUN_KIND,
+        params={"slug": slug, "by": "timer"},
+        user=None,
+        workspace_id=None,
+    )
+    db.flush()
+    long_ago = datetime.now(UTC) - timedelta(seconds=get_settings().worker_stale_seconds + 60)
+    job.status, job.worker_id = "running", "gone-worker"
+    job.attempts, job.heartbeat_at = get_settings().worker_max_attempts, long_ago
+    db.commit()
+
+    assert job_services.recover_stale(db) >= 1
+    db.refresh(job)
+    assert job.status == "failed"
+    assert (db.get(Job, job.id) or job).error
+    assert _bell(db, admin.email, slug) == [("relay.run.failed", f"{slug} 실행 실패")]

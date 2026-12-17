@@ -42,6 +42,7 @@ from relay_core.definition import (
     build_adapter,
     check_adapter,
     check_body,
+    env_names,
 )
 from relay_core.describe import Described, describe, describe_body, find
 from relay_core.mirror import Mirror
@@ -360,7 +361,16 @@ def discover(
         out["found"] = _trim(adapter.discover())
     except Exception as failure:
         out.update(ok=False, error=str(failure))
-    return out
+    hidden: dict[str, Any] = guard.hide_secrets(out, _known_secrets(spec))
+    return hidden
+
+
+def _known_secrets(body: Any) -> list[str | None]:
+    """정의가 푸는 비밀의 값 — 원천이 되돌려 찍었으면 AI 에게 가기 전에 가린다."""
+    from app.modules.relay import services
+
+    env = services.secrets_env()
+    return [env.get(name) for name in env_names(body)]
 
 
 def source_spec(db: Session, url: str, auth: dict[str, Any] | None) -> dict[str, Any]:
@@ -680,7 +690,38 @@ def trial(
 ) -> dict[str, Any]:
     """그 판으로 원천을 받아 보고 · 대상을 보고 · 레시피로 바꿔 본다 — **아무것도 안
     보낸다.** `sample_rows` 면 원천에서 받지 않고 그 견본 행으로(보내 주는 원천을 사용하기
-    전에 끝까지 시험할 때). 보내 주는 원천은 받을 함이 비었으면 시험 수신함을 읽는다."""
+    전에 끝까지 시험할 때). 보내 주는 원천은 받을 함이 비었으면 시험 수신함을 읽는다.
+
+    결과의 보기 값은 탐색처럼 비밀을 가린다(`guard.hide_secrets`) — `columns: "*"` 면 원천의
+    칸이 다 실린다."""
+    found = _trial(
+        db,
+        slug,
+        version,
+        recipe_version=recipe_version,
+        limit=limit,
+        sample_rows=sample_rows,
+    )
+    known = _known_secrets(get(db, slug, version).body)
+    # 원천의 값이 실리는 곳만 — 대상 점검(`target.token` 「정상」 …)은 우리가 쓴 말이다.
+    for part in ("source", "intake", "recipe"):
+        if part in found:
+            found[part] = guard.hide_secrets(found[part], known)
+    target = found.get("target")
+    if isinstance(target, dict) and "relation_drafts" in target:
+        target["relation_drafts"] = guard.hide_secrets(target["relation_drafts"], known)
+    return found
+
+
+def _trial(
+    db: Session,
+    slug: str,
+    version: int,
+    *,
+    recipe_version: int | None,
+    limit: int,
+    sample_rows: list[Any] | None,
+) -> dict[str, Any]:
     from app.modules.relay import recipes, services
     from relay_core.adapters.base import Fetched
 

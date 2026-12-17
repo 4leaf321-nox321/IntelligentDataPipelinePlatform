@@ -190,6 +190,52 @@ def _slug_of(work: kinds.Work) -> str:
     return str(work.params.get("slug") or "")
 
 
+#: 적용을 취소할 때 대상에 보낸 취소의 결과(`Submitter.cancel_apply`) — 이력에 남는 문장.
+TARGET_CANCEL = {
+    "cancelled": "대상 SP의 적용 작업도 취소했습니다.",
+    "requested": "대상 SP에 적용 취소를 요청했습니다. 대상이 다음 묶음에서 멈추고 되돌립니다.",
+    "finished": "대상 SP의 적용이 이미 끝나 취소하지 못했습니다. 다음 확인에서 결과를 "
+    "반영합니다.",
+    "unknown": "대상 SP에 연결할 수 없어 적용 취소를 보내지 못했습니다. 대상 SP의 [작업] "
+    "화면에서 적용 작업을 확인하세요.",
+}
+
+
+@contextlib.contextmanager
+def _cancels_target(pipeline: Pipeline, folder: Workdir) -> Iterator[None]:
+    """적용을 기다리는 동안 이 작업이 취소되면 **대상의 적용 작업에도 취소를 보낸다** — 안
+    그러면 화면은 「취소됨」 인데 대상에서는 적용이 끝까지 돈다(2026-12-13 점검). 결과는
+    파이프라인 이력(`apply_cancelled`)에 남는다. 취소는 그대로 올려 보낸다."""
+    from app.modules.jobs.services import Cancelled, Lost
+    from relay_core.submit import Submitter
+
+    try:
+        yield
+    except Lost:
+        raise  # 남이 되살려 집은 작업 — 그쪽이 계속 돈다
+    except Cancelled:
+        try:
+            state = folder.load_state()
+            plan = state.pending.job_id if state.pending else ""
+            if plan:
+                answer = Submitter(pipeline.target).cancel_apply(plan)
+                if answer != "none":
+                    state.history.append(
+                        {
+                            "at": runner._now(),
+                            "event": "apply_cancelled",
+                            "job_id": plan,
+                            "target": answer,
+                            # 화면의 이력이 까닭 줄로 보인다(`PipelineRuns`).
+                            "reasons": [TARGET_CANCEL.get(answer, answer)],
+                        }
+                    )
+                    folder.save_state(state)
+        except Exception:  # 취소 뒤처리 — 실패해도 취소는 취소다
+            log.warning("대상의 적용 작업 취소 실패: %s", pipeline.slug, exc_info=True)
+        raise
+
+
 def _parts_shown(work: kinds.Work, stage: str) -> Callable[[int, int], None]:
     """나눠 보내는 계획은 조각마다 미리 보기 → 적용 — 어디쯤인지 작업 화면에 보인다."""
 
@@ -211,18 +257,19 @@ def _run_held(work: kinds.Work, *, apply: bool) -> dict[str, Any]:
     reconciled = False
     if apply:
         pending = folder.load_state().pending
-        outcome, record = _engine(
-            work,
-            "relay_core.runner.apply",
-            pipeline,
-            folder,
-            label="적용",
-            progress_kw="progress",
-            on_progress=_parts_shown(work, "적용"),
-            # 승인한 계획 — 넣은 뒤 실행이 계획을 바꿨으면 적용하지 않는다
-            # (`routes.pipeline_apply`).
-            expect=str(work.params.get("plan") or "") or None,
-        )
+        with _cancels_target(pipeline, folder):
+            outcome, record = _engine(
+                work,
+                "relay_core.runner.apply",
+                pipeline,
+                folder,
+                label="적용",
+                progress_kw="progress",
+                on_progress=_parts_shown(work, "적용"),
+                # 승인한 계획 — 넣은 뒤 실행이 계획을 바꿨으면 적용하지 않는다
+                # (`routes.pipeline_apply`).
+                expect=str(work.params.get("plan") or "") or None,
+            )
         outcome.memory = outcome.memory or record
         # **보정 계획을 적용했으면 바로 다시 견준다** — 안 그러면 다음 대조(며칠 뒤)까지 홈이
         # 「어긋남」 을 계속 말한다.
@@ -257,17 +304,18 @@ def _run_held(work: kinds.Work, *, apply: bool) -> dict[str, Any]:
         # 올린다.
         if work.params.get("by") == "timer" and found.auto_apply is not None:
             work.progress("자동 적용 기준 확인", 0, 0)
-            outcome, _record = _engine(
-                work,
-                "relay_core.autoapply.after_run",
-                pipeline,
-                folder,
-                outcome,
-                found.auto_apply,
-                label="자동 적용",
-                progress_kw="progress",
-                on_progress=_parts_shown(work, "자동 적용"),
-            )
+            with _cancels_target(pipeline, folder):
+                outcome, _record = _engine(
+                    work,
+                    "relay_core.autoapply.after_run",
+                    pipeline,
+                    folder,
+                    outcome,
+                    found.auto_apply,
+                    label="자동 적용",
+                    progress_kw="progress",
+                    on_progress=_parts_shown(work, "자동 적용"),
+                )
     return {
         "ok": outcome.status != "blocked",
         "status": outcome.status,

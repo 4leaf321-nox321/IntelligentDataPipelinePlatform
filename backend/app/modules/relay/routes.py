@@ -727,9 +727,10 @@ async def inbound_push(
     """**보내 주는 원천(push)** 이 부른다 — 로그인 없이, 머리글 `X-Relay-Token` 의 비밀로.
     받을 함에 쌓기만 하고, 미러에 넣는 것은 다음 실행이다(`relay/inbound.py`)."""
     inbound.check_size(request.headers.get("content-length"))
-    raw = await request.body()
     trial = request.query_params.get("trial", "").lower() in ("1", "true", "yes")
-    return inbound.receive(db, slug, request.headers.get(inbound.HEADER, ""), raw, trial=trial)
+    adapter = inbound.admit(db, slug, request.headers.get(inbound.HEADER, ""), trial=trial)
+    raw = await inbound.read_capped(request.stream())
+    return inbound.receive(slug, adapter, raw, trial=trial)
 
 
 @router.post("/type-draft")

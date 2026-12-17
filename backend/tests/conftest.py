@@ -42,12 +42,13 @@ os.environ["RELAY_WORK_DIR"] = os.path.join(_WORK.name, "relay")
 # 정제 도구 키트의 **이 PC 설정**(등록한 플랫폼 · 토큰)을 시험이 읽지 않게 — 없는 자리를
 # 가리킨다. 필요한 시험은 제 임시 파일로 바꾼다(`SP_SETTINGS`).
 os.environ["SP_SETTINGS"] = os.path.join(os.devnull, "sp-pipeline-settings.json")
-# 설정을 처음 읽기 **전에** — 앱의 설정은 한 번 읽고 기억한다.
-if WORKER:
-    _scratch = tempfile.mkdtemp(prefix=f"sp-pytest-{WORKER}-")
-    atexit.register(shutil.rmtree, _scratch, ignore_errors=True)
-    os.environ["FILESTORE_DIR"] = os.path.join(_scratch, "filestore")
-    os.environ["LOG_DIR"] = os.path.join(_scratch, "logs")
+# 설정을 처음 읽기 **전에** — 앱의 설정은 한 번 읽고 기억한다. 병렬이 아닐 때도 옮긴다 —
+# 예전에는 xdist 일 때만 옮겨, `-n` 없이 돌린 시험의 로그(일부러 낸 오류까지)가 개발
+# 로그(`backend/logs/`)에 섞였다.
+_scratch = tempfile.mkdtemp(prefix=f"sp-pytest-{WORKER or 'main'}-")
+atexit.register(shutil.rmtree, _scratch, ignore_errors=True)
+os.environ["FILESTORE_DIR"] = os.path.join(_scratch, "filestore")
+os.environ["LOG_DIR"] = os.path.join(_scratch, "logs")
 
 
 def _test_database_url() -> str:
@@ -173,6 +174,25 @@ def _request_timing_in_foreground() -> Iterator[None]:
     writer.discard()
     yield
     writer.discard()
+
+
+@pytest.fixture(autouse=True)
+def _files_settle_at_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    """파일 원천은 고른 파일이 잠깐 그대로인지 보고 읽는다(`adapters.file.SETTLE_SECONDS`) —
+    시험은 방금 쓴 파일을 바로 읽으므로 기다리지 않게 한다. 기다림을 보는 시험은 값을 다시
+    정한다."""
+    from relay_core.adapters import file
+
+    monkeypatch.setattr(file, "SETTLE_SECONDS", 0.0)
+
+
+@pytest.fixture(autouse=True)
+def _fresh_login_addresses() -> None:
+    """로그인 실패는 주소마다 센다(`auth.services._ADDRESS_FAILURES`) — 시험의 요청은 모두 같은
+    주소(`testclient`)라, 앞 시험들이 틀린 비밀번호를 쌓으면 뒤 시험의 로그인이 막힌다."""
+    from app.modules.auth import services
+
+    services._ADDRESS_FAILURES.clear()
 
 
 @pytest.fixture

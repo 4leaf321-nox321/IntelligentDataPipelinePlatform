@@ -326,6 +326,10 @@ def scrub(text: str, headers: Mapping[str, str], extra: Iterable[str] = ()) -> s
     return text
 
 
+class SourceRefused(SourceError):
+    """원천이 4xx 로 거절했다(429 빼고) — 다시 물어도 같다."""
+
+
 def request_json(
     client: httpx.Client,
     url: str,
@@ -372,7 +376,7 @@ def request_json(
             if answer.status_code < 500 and answer.status_code != 429:
                 # 주소까지 지운다 — 다음 쪽 주소에 서버가 `?api_key=…` 를 되돌려 싣는다.
                 said = scrub(f"원천이 요청을 거부했습니다({url}): {last}", sent, secrets)
-                raise SourceError(said[:400])
+                raise SourceRefused(said[:400])
         sleep(min(2**attempt, 10))
     said = scrub(f"원천 요청이 {retries}회 모두 실패했습니다({url}): {last}", sent, secrets)
     raise SourceError(said[:400])
@@ -769,6 +773,8 @@ class RestAdapter:
         records = Records()
         page, offset, cursor, follow = source.start_page, 0, "", ""
         watermark: str | None = None
+        # 원천이 실제로 주는 쪽 크기 — 요청보다 작게 자를 수 있다(아래 「짧은 쪽」).
+        size, probing, first, first_page = source.page_size, False, True, ""
         # 증분에서 펼친 항목의 원소 목록을 다 받았나 — 목록에서 빠진 원소를 지운다.
         families = (
             Families(source.key, source.explode, deleted=source.deleted)
@@ -805,8 +811,18 @@ class RestAdapter:
                             params[source.cursor_param] = cursor
                 if source.paging not in PAGINGS:
                     raise ValueError(f"지원하지 않는 페이지 처리 방식입니다: {source.paging}")
-                body, headers = self._first(params, slots)
-            items = self._items(body)
+                try:
+                    body, headers = self._first(params, slots)
+                    items = self._items(body)
+                except SourceRefused:
+                    if probing:
+                        break  # 마지막 쪽 뒤를 4xx 로 거절하는 원천 — 첫 쪽이 전부였다
+                    raise
+            if follow:
+                items = self._items(body)
+            if probing and _page_mark(items) == first_page:
+                break  # 쪽 넘김을 무시하고 같은 목록을 다시 주는 원천 — 첫 쪽이 전부였다
+            probing, was_first, first = False, first, False
             if limit and source.detail_path:
                 # 시험 — 상세를 쓸데없이 부르지 않게 남은 줄만큼(펼치면 더 짧아질 수 있다).
                 items = items[: max(1, limit - len(records))]
@@ -840,8 +856,15 @@ class RestAdapter:
                         "다음 페이지 주소가 원천과 다른 곳을 가리켜 요청하지 않습니다: "
                         f"{follow}"
                     )
-            elif len(items) < source.page_size:
-                break
+            elif len(items) < size:
+                # **짧은 쪽 하나를 바로 끝으로 보지 않는다** — 첫 쪽이 요청보다 짧으면 데이터가
+                # 그만큼이거나, 원천이 쪽 크기를 몰래 줄였다(상한 100 인 API 에 500 을 청함).
+                # 뒤의 것이면 첫 쪽만 받고 「전량」 으로 쳐 나머지를 다 지웠다(2026-12-13
+                # 점검). 그래서 첫 쪽이 짧으면 다음 쪽을 한 번 더 묻는다 — 비었으면 끝, 차
+                # 있으면 원천의 쪽 크기가 첫 쪽의 길이다.
+                if not (was_first and items):
+                    break
+                size, probing, first_page = len(items), True, _page_mark(items)
             page += 1
             offset += len(items)
         else:
@@ -871,6 +894,12 @@ class RestAdapter:
             return True
         post = source.method.upper() == "POST"
         return post and "{since}" in json.dumps(source.body or {}, ensure_ascii=False)
+
+
+def _page_mark(items: list[Any]) -> str:
+    """한 쪽의 지문 — 쪽 넘김을 무시하고 같은 목록을 다시 주는 원천을 알아본다."""
+    raw = json.dumps(items, sort_keys=True, ensure_ascii=False, default=str)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
 #: 쪽 넘김의 방식.

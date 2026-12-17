@@ -49,6 +49,7 @@ const EVENT_LABEL: Record<string, string> = {
   auto_skipped: '자동 적용 보류',
   reconciled: '대조',
   retract_cancelled: '회수 계획 취소',
+  apply_cancelled: '적용 취소',
   resumed: '재개',
 }
 

@@ -14,6 +14,10 @@
 - 증분이다 — 안 온 것은 그대로(`full` 아님). 지운 것은 삭제 표시(`deleted`) 또는 **비석
   (tombstone — 값이 빈 메시지)**: 식별자가 메시지 키(`_kafka.key`)일 때만 그 키를 지운 것으로
   본다.
+- **변경 시각(`updated_at`)을 적으면 옛 갱신이 새 갱신을 이기지 않는다** — 토픽을 엔티티 키로
+  나누지 않으면 같은 키의 갱신이 여러 파티션으로 와서 받은 차례가 일어난 차례가 아니다. 미러는
+  그 키에 이미 반영한 것보다 옛 변경을 버린다(`records.older`, 2026-12-13 점검). 원천이
+  메시지에 싣는 변경 시각 칸을 적는다 — `_kafka.timestamp` 는 보낸 쪽의 시계라 정본이 아니다.
 - 메시지 값의 꼴(`format`) — `json`(객체 하나 · 목록 · `rows_path` 자리의 목록), `avro`(스키마
   레지스트리의 Confluent 꼴 — 앞 1바이트 0 · 스키마 번호 4바이트, `schema_registry`), `text`
   (`{"value": 글}`). 항목마다 `_kafka`(key · topic · partition · offset · timestamp)를 붙인다 —

@@ -768,3 +768,35 @@ def test_실패가_반복되면_요청을_재우지_않고_기다리는_동안�
     assert client.post("/api/auth/login", json=right).status_code == 200
     db.refresh(user)
     assert user.failed_logins == 0
+
+
+def test_한_주소의_실패가_쌓이면_다른_계정도_잠시_받지_않는다(
+    client: TestClient, db: Session, workspace: Workspace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """계정마다 늦추기는 여러 계정에 한 번씩 넣어 보는 시도를 못 막는다 — 주소마다 센다."""
+    from app.config import get_settings
+    from app.modules.auth import services as auth_services
+
+    monkeypatch.setattr(get_settings(), "login_address_failures", 3)
+    user = _make_user(db, workspace, label="spray", is_system_admin=False, role="member")
+    for n in range(3):
+        guess = {"email": f"nobody-{n}@example.local", "password": "guess-1234"}
+        assert client.post("/api/auth/login", json=guess).status_code == 401
+
+    right = {"email": user.email, "password": PASSWORD}
+    held = client.post("/api/auth/login", json=right)
+    assert held.status_code == 429, held.text
+    body = held.json()["error"]
+    assert body["code"] == code("AUTH", 22) and body["details"]["retry_after"] > 0
+    assert "분 동안 로그인할 수 없습니다" in body["message"]
+    # 그 계정의 실패로는 세지 않는다 — 비밀번호를 견주지 않았다.
+    db.refresh(user)
+    assert user.failed_logins == 0
+    assert auth_services._address_cooling("10.0.0.9") == 0  # 다른 주소는 그대로
+
+    # 창이 지나면 다시 받는다.
+    window = get_settings().login_failure_window_minutes * 60
+    for seen in auth_services._ADDRESS_FAILURES.values():
+        for index in range(len(seen)):
+            seen[index] -= window + 1
+    assert client.post("/api/auth/login", json=right).status_code == 200

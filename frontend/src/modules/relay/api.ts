@@ -134,6 +134,7 @@ export type RunCounts = Record<string, Record<string, Record<string, number>>>
  * · nothing · auto_skipped · reconciled · retract_cancelled(걷어내기 거둠) · resumed(다시 켬). 걷어내기
  * 계획은 `planned` 에 `origin: "retract"` 와 고른 것(`scope`)을 싣는다. 자동 적용이 적용했으면 `applied` 에 `by: "auto"` 가 붙고(사람의 적용에는 없다), 타이머의
  * 실행이 기준을 못 넘어 계획이 사람을 기다리면 `auto_skipped` 가 그 까닭(`reasons`)을 싣는다.
+ * 적용을 취소하면 `apply_cancelled` 가 대상 SP 에 보낸 취소의 결과(`reasons`)를 싣는다.
  * 대조는 `reconciled` 에 어긋남 수(`drift`)와 한 줄(`summary`)을, 대조의 보정 계획은 `planned` 에
  * `origin: "reconcile"` 을 싣는다.
  */

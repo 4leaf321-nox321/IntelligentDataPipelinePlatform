@@ -7,8 +7,12 @@
 from __future__ import annotations
 
 import functools
+import logging
 import math
+import threading
+import time
 import uuid
+from collections import deque
 from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import select
@@ -26,6 +30,7 @@ from app.shared import audit, scopes
 from app.shared.errors import AppError, Forbidden, NotFound, code
 
 _INVALID_LOGIN = "이메일 또는 비밀번호가 올바르지 않습니다."
+log = logging.getLogger(__name__)
 
 
 def _now() -> datetime:
@@ -108,6 +113,71 @@ def _note_failure(db: Session, user: User) -> float:
     return delay
 
 
+#: 주소마다 최근 로그인 실패의 시각(monotonic) — 프로세스 안에만 둔다(워커마다 따로 센다).
+_ADDRESS_FAILURES: dict[str, deque[float]] = {}
+_ADDRESS_LOCK = threading.Lock()
+#: 지켜볼 주소의 상한 — 주소를 바꿔 가며 보내도 메모리가 끝없이 늘지 않게.
+_ADDRESS_MAX = 10_000
+
+
+def _address_cooling(address: str | None) -> float:
+    """그 주소에서 다음 시도를 받기까지 남은 초 — 창 안의 실패가 `login_address_failures` 에
+    닿았으면, 상한 아래로 내려갈 만큼 옛 실패가 창을 벗어날 때까지."""
+    settings = get_settings()
+    limit = settings.login_address_failures
+    if not address or limit <= 0:
+        return 0.0
+    window = settings.login_failure_window_minutes * 60.0
+    now = time.monotonic()
+    with _ADDRESS_LOCK:
+        seen = _ADDRESS_FAILURES.get(address)
+        while seen and now - seen[0] > window:
+            seen.popleft()
+        if not seen:
+            _ADDRESS_FAILURES.pop(address, None)
+            return 0.0
+        if len(seen) < limit:
+            return 0.0
+        return max(0.0, seen[len(seen) - limit] + window - now)
+
+
+def _note_address_failure(address: str | None) -> None:
+    settings = get_settings()
+    limit = settings.login_address_failures
+    if not address or limit <= 0:
+        return
+    window = settings.login_failure_window_minutes * 60.0
+    now = time.monotonic()
+    with _ADDRESS_LOCK:
+        seen = _ADDRESS_FAILURES.get(address)
+        if seen is None:
+            if len(_ADDRESS_FAILURES) >= _ADDRESS_MAX:
+                _forget_addresses(now, window)
+            seen = _ADDRESS_FAILURES[address] = deque(maxlen=limit * 2)
+        seen.append(now)
+        crossed = len(seen) == limit
+    if crossed:
+        # 문턱을 넘는 순간 한 번만 — 여러 계정을 돌며 넣어 보는 시도일 수 있다.
+        log.warning(
+            "로그인: 주소 %s 에서 %d분 안에 실패가 %d번 — 상한 아래로 내려갈 때까지 "
+            "받지 않는다",
+            address,
+            settings.login_failure_window_minutes,
+            limit,
+        )
+
+
+def _forget_addresses(now: float, window: float) -> None:
+    """창이 지난 주소를 버리고, 그래도 넘치면 가장 오래 조용한 것부터 버린다(잠금 안에서)."""
+    for address in [a for a, seen in _ADDRESS_FAILURES.items() if now - seen[-1] > window]:
+        del _ADDRESS_FAILURES[address]
+    extra = len(_ADDRESS_FAILURES) - _ADDRESS_MAX + 1
+    if extra > 0:
+        quiet = sorted(_ADDRESS_FAILURES, key=lambda a: _ADDRESS_FAILURES[a][-1])
+        for address in quiet[:extra]:
+            del _ADDRESS_FAILURES[address]
+
+
 def normalize_login_id(email: str) -> str:
     """로그인 아이디를 저장 · 조회하는 모양 — 앞뒤 공백을 떼고 소문자로.
 
@@ -124,7 +194,20 @@ def _dummy_hash() -> str:
     return security.hash_password("no-such-account")
 
 
-def authenticate(db: Session, email: str, password: str) -> User:
+def authenticate(db: Session, email: str, password: str, address: str | None = None) -> User:
+    """아이디 · 비밀번호로 그 사람. `address` 는 요청의 원격 주소 — 주소마다의 실패 상한
+    (`login_address_failures`)을 본다."""
+    crowded = _address_cooling(address)
+    if crowded > 0:
+        # 계정을 찾기 전에 — 여러 계정을 돌며 넣어 보는 시도는 계정마다 늦추기로 안 막힌다.
+        minutes = math.ceil(crowded / 60)
+        raise AppError(
+            code("AUTH", 22),
+            f"이 주소에서 로그인 실패가 반복되어 {minutes}분 동안 로그인할 수 없습니다. "
+            "잠시 후 다시 시도하세요.",
+            status=429,
+            details={"retry_after": math.ceil(crowded)},
+        )
     user = db.scalar(select(User).where(User.email == normalize_login_id(email)))
 
     # 계정이 없을 때도 해시 비교를 **한 번만** 수행해 응답 시간으로 계정 존재 여부가
@@ -132,6 +215,7 @@ def authenticate(db: Session, email: str, password: str) -> User:
     # 느려져 거꾸로 새었다(2026-10-08) — 미리 만든 것과 견준다.
     if user is None:
         security.verify_password(password, _dummy_hash())
+        _note_address_failure(address)
         raise AppError(code("AUTH", 1), _INVALID_LOGIN, status=401)
 
     wait = cooling(user)
@@ -147,6 +231,7 @@ def authenticate(db: Session, email: str, password: str) -> User:
         )
     if not security.verify_password(password, user.password_hash):
         _note_failure(db, user)
+        _note_address_failure(address)
         raise AppError(code("AUTH", 1), _INVALID_LOGIN, status=401)
 
     ensure_can_sign_in(user)

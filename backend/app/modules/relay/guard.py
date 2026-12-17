@@ -280,6 +280,90 @@ PROCESS_ENV = {
 }
 
 
+#: 원천이 돌려준 값에서 가릴 부분 — `_LOOKS_SECRET` 과 같은 모양에 JWT 를 더했다. 앞의 이름
+#: (`://사용자:` · `Bearer ` · `?api_key=`)은 남겨 무엇이 있었는지는 보이게 한다.
+_SECRET_PART = re.compile(
+    r"(?P<lead>://[^/\s:@]*:)[^/\s@]+(?=@)"
+    # `Bearer` 는 어디서든 토큰 꼴(16자 넘게)이 뒤따를 때, `Basic` 은 값의 맨 앞이나
+    # `Authorization:` 뒤에서만 — 「Basic configuration」 같은 보통 글을 가리지 않게.
+    r"|(?P<bearer>\bbearer\s+)[\w.~+/=-]{16,}"
+    # base64 꼴(숫자 · `+/=` 가 있거나 소문자 뒤에 대문자) — 낱말 하나는 아니다.
+    r"|(?P<basic>(?:^\s*|authorization:\s*)basic\s+)"
+    r"(?-i:(?=[A-Za-z0-9+/]*(?:[0-9+/=]|[a-z][A-Za-z0-9+/]*[A-Z])))"
+    r"[A-Za-z0-9+/]{8,}={0,2}(?![\w+/=])"
+    r"|(?P<query>[?&](?:api[_-]?key|apikey|access[_-]?token|token|password|passwd|pwd|secret"
+    r"|client[_-]?secret|sig|signature)=)[^&\s\"']{4,}"
+    r"|\beyJ[\w-]{8,}\.[\w-]{8,}\.[\w-]{8,}",
+    re.I,
+)
+MASK = "***"
+
+
+def _secret_name(name: str) -> bool:
+    """칸 이름이 비밀 같은가 — `apiKey` · `accessToken` 처럼 낙타 표기도 본다."""
+    snake = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", name)
+    return name in SECRET_FIELDS or bool(_SECRET_KEY.search(snake))
+
+
+def _kept(found: re.Match[str]) -> str:
+    """가린 값 앞에 남길 이름 — `://사용자:` · `Bearer ` · `?api_key=`."""
+    names = ("lead", "bearer", "basic", "query")
+    return next((found.group(one) for one in names if found.group(one)), "")
+
+
+def _last_segment(path: str) -> str:
+    parts = [one for one in re.split(r"[./\[\]@]", path) if one]
+    return parts[-1] if parts else path
+
+
+def hide_secrets(found: Any, known: Iterable[str | None] = ()) -> Any:
+    """원천이 돌려준 것(탐색 · 시험의 보기 값)에서 비밀을 가린다 — 이 결과는 AI(MCP)에게 간다.
+
+    셋을 가린다.
+
+    - **이름이 비밀 같은 칸의 값**(`password` · `api_key` · `accessToken` …) — 원천의 행에
+      사용자의 비밀번호 해시나 다른 시스템의 키가 들어 있을 수 있다. 칸의 자리와 이름은
+      남긴다(정의의 열로 고를지는 사람이 정한다).
+    - **우리가 원천에 실어 보낸 비밀이 되돌아온 것**(`known` — 정의가 푸는 환경 변수의 값) —
+      받은 머리글이나 요청을 그대로 되돌려 찍는 원천이 있다.
+    - **값의 모양이 비밀인 부분** — 주소 안의 비밀번호, `Bearer …`, 질의의 키, JWT.
+
+    열 이름 → 자리 표(`columns`)는 키가 열 이름이고 값이 자리라 이름으로 가리지 않는다.
+    """
+    values = sorted({one for one in known if one and len(one) >= 6}, key=len, reverse=True)
+
+    def text(value: str) -> str:
+        for one in values:
+            value = value.replace(one, MASK)
+        return _SECRET_PART.sub(lambda m: _kept(m) + MASK, value)
+
+    def walk(value: Any, hidden: bool, names_only: bool = False) -> Any:
+        if isinstance(value, str):
+            return MASK if hidden and value else text(value)
+        if isinstance(value, list):
+            return [walk(one, hidden) for one in value]
+        if isinstance(value, dict):
+            path = value.get("path")
+            if "sample" in value and isinstance(path, str):
+                # 탐색의 「자리 · 보기 값」 한 줄 — 자리의 끝 이름으로 본다.
+                secret = hidden or _secret_name(_last_segment(path))
+                return {
+                    key: walk(one, secret if key == "sample" else hidden)
+                    for key, one in value.items()
+                }
+            return {
+                key: walk(
+                    one,
+                    hidden or (not names_only and _secret_name(str(key))),
+                    names_only=key == "columns" and isinstance(one, dict),
+                )
+                for key, one in value.items()
+            }
+        return MASK if hidden and value is not None and not isinstance(value, bool) else value
+
+    return walk(found, False)
+
+
 def forbidden_env() -> set[str]:
     """이 플랫폼 자신의 설정 이름 — 정의가 비밀 자리로 가리키면 안 된다. 대소문자를 가리지
     않는다(`https_proxy` 도 같다)."""

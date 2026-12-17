@@ -71,6 +71,10 @@ changes 에 포털의 `sub` · 무엇으로 찾았나(`matched_by`: email | sub)
 ACCOUNT_PORTAL_REQUESTED = "account.portal_requested"
 """처음 보는 사람이 포털로 들어와 **가입 신청(승인 대기)** 이 만들어졌다 — 이름 · 아이디는
 포털의 토큰에서, 비밀번호는 없다(포털로만 들어온다). 승인은 다른 신청과 같다."""
+ACCOUNT_PORTAL_CLAIMED = "account.portal_claimed"
+"""화면에서 가입 신청된 **승인 대기** 계정에 포털이 보증한 신원이 맞아, 그 신청의 비밀번호를
+지웠다 — 남이 먼저 그 아이디로 신청해 둔 비밀번호가 승인 뒤에 살아나지 않게. changes 에
+무엇으로 맞았나(`matched_by`) · 포털의 `sub`."""
 GATEWAY_DELEGATED = "auth.gateway_delegated"
 """HWAX 게이트웨이가 그 사람 명의의 개인 토큰을 받아 갔다(게이트웨이 위임 발급, ADR 0028) —
 통로 `hwax-gateway`, 대상은 새 토큰, changes 에 client · 범위 · 만료 · 회수한 직전 토큰 수 ·

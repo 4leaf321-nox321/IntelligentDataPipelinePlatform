@@ -90,6 +90,70 @@ def test_쪽을_끝까지_넘기고_인증과_증분을_싣는다() -> None:
     assert seen[0].url.params["updated_since"] == "2026-11-01T00:00:00Z"
 
 
+def _rows(n: int) -> list[dict[str, Any]]:
+    return [
+        {
+            "id": f"M{i:03d}",
+            "name": f"모델 {i}",
+            "kind": "A",
+            "base": None,
+            "updated_at": f"2026-11-01T00:{i // 60:02d}:{i % 60:02d}Z",
+        }
+        for i in range(n)
+    ]
+
+
+def test_원천이_쪽_크기를_몰래_줄여도_끝까지_받는다() -> None:
+    """상한 3 인 원천에 10 을 청하면 첫 쪽이 3 건이다 — 짧은 쪽 하나를 끝으로 보면 첫 쪽만 받고
+    「전량」 으로 쳐 나머지를 다 지웠다(2026-12-13 점검)."""
+    rows, seen = _rows(8), []
+
+    def capped(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        page = int(request.url.params["page"])
+        size = min(int(request.url.params["page_size"]), 3)
+        return httpx.Response(200, json={"items": rows[(page - 1) * size : page * size]})
+
+    got = _adapter(capped, page_size=10, since_param=None).fetch(None)
+    assert [one.key for one in got.records] == [one["id"] for one in rows]
+    assert got.full and len(seen) == 3  # 3 · 3 · 2(덜 참 — 원천의 쪽 크기 3 보다 짧다)
+
+
+def test_첫_쪽이_전부면_한_번만_더_묻고_끝낸다() -> None:
+    seen: list[httpx.Request] = []
+    got = _adapter(_paged(ROWS, seen), page_size=10).fetch(None)
+    assert [one.key for one in got.records] == ["M1", "M2", "M3"]
+    assert len(seen) == 2 and seen[1].url.params["page"] == "2"  # 빈 쪽을 보고 끝
+
+
+def test_쪽_넘김을_무시하거나_거절하는_원천도_첫_쪽이_전부다() -> None:
+    """쪽 번호를 무시하고 같은 목록을 주거나, 마지막 쪽 뒤를 4xx 로 거절하는 원천 — 전에는
+    짧은 첫 쪽에서 멈춰 그대로 됐다. 다시 묻는 것이 그런 원천을 깨지 않는다."""
+
+    def ignores(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"items": ROWS})
+
+    got = _adapter(ignores, page_size=10).fetch(None)
+    assert [one.key for one in got.records] == ["M1", "M2", "M3"]
+
+    def refuses(request: httpx.Request) -> httpx.Response:
+        if request.url.params["page"] != "1":
+            return httpx.Response(404, json={"error": "page out of range"})
+        return httpx.Response(200, json={"items": ROWS})
+
+    got = _adapter(refuses, page_size=10).fetch(None)
+    assert [one.key for one in got.records] == ["M1", "M2", "M3"] and got.full
+
+    # 둘째 쪽 뒤의 거절은 진짜 오류다 — 첫 쪽만 다시 물어 확인한다.
+    def broken(request: httpx.Request) -> httpx.Response:
+        if request.url.params["page"] == "3":
+            return httpx.Response(400, json={"error": "bad"})
+        return httpx.Response(200, json={"items": ROWS[:2]})
+
+    with pytest.raises(SourceError, match="거부"):
+        _adapter(broken, page_size=2).fetch(None)
+
+
 def test_증분_칸이_없으면_워터마크가_있어도_전량이다() -> None:
     """`since` 를 실어 보낼 자리가 없으면 원천은 늘 전부를 준다 — 「증분」 으로 두면 원천에서
     사라진 행을 미러가 영영 들고 있었다(2026-11-27 점검)."""

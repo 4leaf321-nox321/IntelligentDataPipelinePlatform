@@ -11,12 +11,15 @@ import logging
 import os
 import socket
 import threading
+import time
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, BinaryIO
 
 from sqlalchemy import and_, event, exists, func, or_, select, text, update
+from sqlalchemy.exc import InterfaceError, OperationalError
 from sqlalchemy.orm import Session, aliased, defer
 
 from app.config import get_settings
@@ -413,6 +416,38 @@ def heartbeat(worker_id: str, job_id: uuid.UUID | None) -> bool:
     return wanted
 
 
+def progress_reporter(job_id: uuid.UUID, worker_id: str) -> Callable[[str, int, int], None]:
+    """작업의 진행 보고(`Work.progress`) — 적고, 취소 요청이 있으면 `Cancelled`.
+
+    **DB 가 잠깐 끊겨도 작업을 버리지 않는다.** 진행은 몇 초마다 적는다(작업 프로세스의
+    심장박동). 예전에는 그 한 번이 연결 오류를 내면 몇 시간째 돌던 실행 · 적용이 그 자리에서
+    실패했다(2026-12-13 점검 — DB 재시작 · 망 순단). 이제 그 박동은 건너뛰고 다음 보고에서
+    다시 적는다. 건너뛰어도 안전하다 — 다음에 적을 때 **아직 이 워커의 것인지** 본다(`Lost`).
+    그 사이 박동이 멎어 남이 되살려 집었으면 거기서 멈춘다. 끊김이 `worker_stale_seconds` 를
+    넘으면 그때는 실패로 끝낸다(DB 없이 끝까지 돌아도 결과를 적을 곳이 없다)."""
+    failing_since: list[float] = []
+
+    def progress(stage: str, done: int, total: int) -> None:
+        try:
+            cancelled = report_progress(job_id, worker_id, stage, done, total)
+        except (OperationalError, InterfaceError) as caught:
+            now = time.monotonic()
+            failing_since[:1] = failing_since[:1] or [now]
+            if now - failing_since[0] > get_settings().worker_stale_seconds:
+                raise
+            log.warning(
+                "작업 %s 의 진행을 적지 못했습니다(DB 연결) — 다음 보고에서 다시 적습니다: %s",
+                job_id,
+                str(caught).splitlines()[0][:200],
+            )
+            return
+        failing_since.clear()
+        if cancelled:
+            raise Cancelled()
+
+    return progress
+
+
 def report_progress(
     job_id: uuid.UUID, worker_id: str, stage: str, done: int, total: int
 ) -> bool:
@@ -539,6 +574,12 @@ def recover_stale(db: Session) -> int:
     if stale:
         wake(db)
     db.commit()
+    # **여기서 「실패」 로 끝낸 작업도 끝난 작업이다** — 알림 · 뒤처리(`Kind.after`)를 부른다.
+    # 안 그러면 워커가 세 번 죽어 끝난 타이머의 실행이 아무 말 없이 실패로 남았다(2026-12-13
+    # 점검 — 시킨 사람이 없어 「오래 걸린 작업」 알림도 없다).
+    for job in stale:
+        if job.status == "failed":
+            finished(db, job)
     return len(stale)
 
 
@@ -718,9 +759,7 @@ def _run(job: Job, *, worker_id: str) -> Outcome:
     if spec is None:
         return Outcome("failed", error=f"지원하지 않는 작업 종류입니다: {job.kind}")
 
-    def progress(stage: str, done: int, total: int) -> None:
-        if report_progress(job.id, worker_id, stage, done, total):
-            raise Cancelled()
+    progress = progress_reporter(job.id, worker_id)
 
     with SessionLocal() as db:
         hold(db, job.id, worker_id)
@@ -853,16 +892,22 @@ def settle(job_id: uuid.UUID, outcome: Outcome, *, worker_id: str) -> None:
                 return
         row = db.get(Job, job_id)
         if row is not None:
-            announce(db, row)
-            spec = kinds.get(row.kind)
-            after = spec.after if spec is not None else None
-            if after is not None and row.status in ("done", "failed"):
-                try:
-                    with db.begin_nested():
-                        after(db, row)
-                except Exception:  # 뒤처리가 실패했다고 작업의 결과가 바뀌면 안 된다
-                    log.exception("작업 %s (%s) 의 뒤처리가 실패했습니다", row.id, row.kind)
-            db.commit()
+            finished(db, row)
+
+
+def finished(db: Session, row: Job) -> None:
+    """끝난 작업의 뒤 — 시킨 사람에게 알리고(`announce`) 종류의 뒤처리(`Kind.after`)를 부른다.
+    끝난 상태를 적고 **커밋한 뒤에** 부른다(`settle` · `recover_stale`)."""
+    announce(db, row)
+    spec = kinds.get(row.kind)
+    after = spec.after if spec is not None else None
+    if after is not None and row.status in ("done", "failed"):
+        try:
+            with db.begin_nested():
+                after(db, row)
+        except Exception:  # 뒤처리가 실패했다고 작업의 결과가 바뀌면 안 된다
+            log.exception("작업 %s (%s) 의 뒤처리가 실패했습니다", row.id, row.kind)
+    db.commit()
 
 
 def announce(db: Session, job: Job) -> None:

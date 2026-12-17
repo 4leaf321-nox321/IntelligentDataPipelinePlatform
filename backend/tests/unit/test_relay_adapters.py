@@ -99,6 +99,44 @@ def test_JSON_과_Excel_과_URL(tmp_path: Path) -> None:
     assert remote.discover()["columns"] == {"LOT_ID": "LOT_ID"}
 
 
+def test_파일이_아직_쓰이는_중이면_그대로일_때까지_기다렸다_읽는다(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """내보내기가 쓰는 중인 파일을 반쯤 읽으면 나머지 행이 다 지운 것이 됐다(2026-12-13 점검).
+    공유 폴더는 그쪽 시계를 믿지 않고 두 번 본다 — 크기까지 같아야 읽는다."""
+    from relay_core.adapters import file
+
+    monkeypatch.setattr(file, "SETTLE_SECONDS", 5.0)
+    sizes = iter([100, 250, 400, 400])
+    waits: list[float] = []
+
+    class Growing:
+        def listdir(self, folder: str) -> list[tuple[str, float, int]]:
+            return [("old.csv", 1.0, 10), ("lots.csv", 9.0, next(sizes))]
+
+        def read(self, path: str) -> bytes:
+            return b"LOT_ID\nL1\n"
+
+    source = FileSource(location="smb://mesfs01/export/*.csv", key="LOT_ID")
+    got = FileAdapter(source, smb=Growing(), sleep=waits.append).fetch(None)  # type: ignore[arg-type]
+    assert [one.key for one in got.records] == ["L1"] and waits == [5.0, 5.0, 5.0]
+
+    monkeypatch.setattr(file, "SETTLE_LIMIT", 10.0)
+    sizes = iter(range(100, 10_000, 100))
+    with pytest.raises(SourceError, match="계속 바뀌어"):
+        FileAdapter(source, smb=Growing(), sleep=lambda _s: None).fetch(None)  # type: ignore[arg-type]
+
+
+def test_JSON_의_모든_칸은_모든_행에서_모은다(tmp_path: Path) -> None:
+    """첫 행에 없는 칸이 빠졌다 — 뒤 행에만 있는 칸도 열이 된다(2026-12-13 점검)."""
+    rows = [{"id": "A", "name": "가"}, {"id": "B", "name": "나", "grade": "S", "tags": ["x"]}]
+    drop = tmp_path / "rows.json"
+    drop.write_text(json.dumps(rows, ensure_ascii=False), encoding="utf-8")
+    got = FileAdapter(FileSource(location=str(drop), key="id")).fetch(None)
+    by_key = {one.key: dict(one.values) for one in got.records}
+    assert by_key["B"]["grade"] == "S" and "grade" in by_key["A"] and "tags" not in by_key["B"]
+
+
 # --- XML · SOAP ------------------------------------------------------------------------------
 
 XML = b"""<?xml version="1.0"?>
@@ -126,6 +164,22 @@ def test_XML_은_XPath_로_집고_속성과_여러_값을_읽는다() -> None:
     first, second = got.records
     assert dict(first.values) == {"QTY": "10", "LINE": "A1", "TAGS": "x;y"}
     assert second.deleted and got.watermark == "2026-11-01T00:00:00Z"
+
+
+def test_XML_도_원천이_쪽_크기를_줄이면_끝까지_받는다() -> None:
+    """상한 2 인 원천에 10 을 청한다 — 짧은 첫 쪽 하나를 끝으로 보면 나머지를 다 지웠다
+    (2026-12-13 점검). 쪽 번호를 무시하는 원천은 같은 쪽을 알아보고 멈춘다(위의 시험들)."""
+    lots = [f"<r:Lot><r:Id>L{i}</r:Id></r:Lot>" for i in range(5)]
+
+    def capped(request: httpx.Request) -> httpx.Response:
+        page = int(request.url.params["page"])
+        body = "".join(lots[(page - 1) * 2 : page * 2])
+        return httpx.Response(
+            200, content=f'<r:Lots xmlns:r="urn:mes">{body}</r:Lots>'.encode()
+        )
+
+    got = _xml(capped, paging="page", page_size=10, columns={}, updated_at=None, deleted=None)
+    assert [one.key for one in got.fetch(None).records] == [f"L{i}" for i in range(5)]
 
 
 def test_SOAP_은_봉투에_증분을_넣고_Fault_면_멈춘다() -> None:
@@ -317,7 +371,9 @@ def test_공유_폴더에서_이름이_맞는_것_중_가장_늦게_바뀐_것�
     source = FileSource(location="smb://mesfs01/export/daily/lots-*.csv", key="LOT_ID")
     got = FileAdapter(source, smb=share, sleep=lambda _s: None).fetch(None)
     assert [one.key for one in got.records] == ["NEW"]
+    # 폴더를 두 번 훑는다 — 고른 파일이 그대로인지(쓰는 중이 아닌지) 보고 읽는다.
     assert share.asked == [
+        "\\\\mesfs01\\export\\daily",
         "\\\\mesfs01\\export\\daily",
         "\\\\mesfs01\\export\\daily\\lots-1105.csv",
     ]

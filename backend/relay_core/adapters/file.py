@@ -17,9 +17,10 @@
   행은 미러에서 빠져 다음 비교에서 무덤이 된다(지운 것). 삭제 칸(`deleted`)이 있으면 그것도
   본다.
 - `location` 에 `*` 가 있으면 맞는 파일 중 **가장 늦게 바뀐 것** 하나를 읽는다(날짜가 붙는
-  내보내기).
-- `columns: "*"` 면 머리글 그대로 열이 된다. 이름을 바꾸려면 `{"열": "머리글"}`(JSON 은 점
-  자리).
+  내보내기). **고른 파일이 `SETTLE_SECONDS` 동안 그대로여야**(바뀐 때 · 크기) 읽는다 —
+  내보내기가 아직 쓰는 중인 파일을 반쯤 읽으면 나머지 행이 다 지운 것이 됐다(2026-12-13 점검).
+- `columns: "*"` 면 머리글 그대로 열이 된다 — JSON 은 **모든 행의 칸을 모아**(첫 행에 없는
+  칸도). 이름을 바꾸려면 `{"열": "머리글"}`(JSON 은 점 자리).
 - 인코딩 `auto` 는 BOM 붙은 UTF-8 → UTF-8 → CP949 차례(사내 엑셀 CSV 가 흔히 CP949 다).
 - Parquet(`*.parquet` · `*.pq`)은 묶음으로 흘려 읽어 받은 행이 크면 디스크로 넘긴다(`Records`).
   값의 꼴은 `adapters.parquet` — 십진수는 글 그대로, 시각은 ISO, 구조체는 점 자리로.
@@ -29,6 +30,7 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import csv
 import fnmatch
 import functools
@@ -38,6 +40,7 @@ import hmac
 import io
 import json
 import os
+import stat
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -60,6 +63,13 @@ from relay_core.adapters.rest import (
     value_at,
 )
 from relay_core.records import Records, SourceRecord
+
+#: 고른 파일이 이만큼(초) 그대로여야 읽는다 — 바뀐 때 · 크기를 두 번 견준다. 서버의 폴더는
+#: 바뀐 지 이만큼 지났으면 기다리지 않는다(같은 시계). 공유 폴더 · SFTP 는 그쪽 시계를 믿지
+#: 않고 늘 두 번 본다.
+SETTLE_SECONDS = 5.0
+#: 계속 바뀌면 이만큼(초) 기다린 뒤 멈춘다.
+SETTLE_LIMIT = 300.0
 
 
 @dataclass(frozen=True)
@@ -127,14 +137,15 @@ class _SmbClient:
             )
         self._server = server
 
-    def listdir(self, folder: str) -> list[tuple[str, float]]:
+    def listdir(self, folder: str) -> list[tuple[str, float, int]]:
         import smbclient
 
-        return [
-            (entry.name, entry.stat().st_mtime)
-            for entry in smbclient.scandir(folder, **self._kwargs)
-            if entry.is_file()
-        ]
+        out: list[tuple[str, float, int]] = []
+        for entry in smbclient.scandir(folder, **self._kwargs):
+            if entry.is_file():
+                info = entry.stat()
+                out.append((entry.name, info.st_mtime, int(info.st_size)))
+        return out
 
     def read(self, path: str) -> bytes:
         import smbclient
@@ -221,13 +232,13 @@ class _SftpClient:
                 f"sftp에 연결할 수 없습니다({self.host}): {type(failure).__name__}: {said}"
             ) from None
 
-    def listdir(self, folder: str) -> list[tuple[str, float]]:
+    def listdir(self, folder: str) -> list[tuple[str, float, int]]:
         import stat
 
         transport, sftp = self._open()
         try:
             return [
-                (one.filename, float(one.st_mtime or 0))
+                (one.filename, float(one.st_mtime or 0), int(one.st_size or 0))
                 for one in sftp.listdir_attr(folder)
                 if one.st_mode is not None and stat.S_ISREG(one.st_mode)
             ]
@@ -302,14 +313,18 @@ class FileAdapter:
             return self._from_share(where)
         if where.startswith("sftp://"):
             return self._from_sftp(where)
-        matches = (
-            sorted(glob.glob(where), key=os.path.getmtime)
-            if any(c in where for c in "*?[")
-            else [where]
-        )
-        if not matches or not Path(matches[-1]).is_file():
-            raise SourceError(f"파일이 없습니다: {where}")
-        path = Path(matches[-1])
+        pattern = any(c in where for c in "*?[")
+
+        def look() -> tuple[Any, ...] | None:
+            found: list[tuple[str, float, int]] = []
+            for name in glob.glob(where) if pattern else [where]:
+                with contextlib.suppress(OSError):  # 훑는 사이에 지워졌다
+                    info = os.stat(name)
+                    if stat.S_ISREG(info.st_mode):
+                        found.append((name, info.st_mtime, info.st_size))
+            return max(found, key=lambda one: one[1]) if found else None
+
+        path = Path(self._steady(look, where, same_clock=True))
         if self.roots is not None:
             real = path.resolve()
             if not any(real.is_relative_to(root) for root in self.roots):
@@ -337,14 +352,7 @@ class FileAdapter:
         last = ""
         for attempt in range(max(1, self.source.retries)):
             try:
-                found = [
-                    (name, mtime)
-                    for name, mtime in files.listdir(unc)
-                    if fnmatch.fnmatchcase(name.lower(), pattern.lower())
-                ]
-                if not found:
-                    raise SourceError(f"파일이 없습니다: {where}")
-                name = max(found, key=lambda one: one[1])[0]
+                name = self._steady(lambda: _newest(files.listdir(unc), pattern), where)
                 return name, files.read(f"{unc}\\{name}")
             except SourceError:
                 raise
@@ -372,14 +380,7 @@ class FileAdapter:
                 f"폴더 이름에는 *를 사용할 수 없습니다. 파일 이름에만 사용합니다: {where}"
             )
         files = self._sftp or _SftpClient(parts.hostname, parts.port or 22, self.source)
-        found = [
-            (name, mtime)
-            for name, mtime in files.listdir(folder)
-            if fnmatch.fnmatchcase(name.lower(), pattern.lower())
-        ]
-        if not found:
-            raise SourceError(f"파일이 없습니다: {where}")
-        name = max(found, key=lambda one: one[1])[0]
+        name = self._steady(lambda: _newest(files.listdir(folder), pattern), where)
         return name, files.read(f"{folder.rstrip('/')}/{name}")
 
     def _format(self, name: str) -> str:
@@ -472,15 +473,54 @@ class FileAdapter:
             return name, digest, items
         raise SourceError(f"지원하지 않는 형식입니다: {kind}")
 
-    def _columns(self, sample: dict[str, Any]) -> Mapping[str, str]:
-        if self.source.columns == "*":
-            return {
-                str(key): str(key)
-                for key in sample
-                if not isinstance(sample[key], (dict, list))
-            }
-        assert isinstance(self.source.columns, Mapping)
-        return self.source.columns
+    def _steady(
+        self,
+        look: Callable[[], tuple[Any, ...] | None],
+        where: str,
+        *,
+        same_clock: bool = False,
+    ) -> str:
+        """가장 늦게 바뀐 파일의 이름 — **`SETTLE_SECONDS` 동안 그대로일 때**(바뀐 때 · 크기).
+        `look()` 은 그 파일의 (이름, 바뀐 때[, 크기]), 없으면 None. 공유 폴더로 복사한 파일은
+        바뀐 때를 원본 그대로 두기도 해서 크기도 견준다."""
+        seen = look()
+        if seen is None:
+            raise SourceError(f"파일이 없습니다: {where}")
+        if same_clock and time.time() - float(seen[1]) >= SETTLE_SECONDS:
+            return str(seen[0])
+        waited = 0.0
+        while True:
+            self._sleep(SETTLE_SECONDS)
+            waited += SETTLE_SECONDS
+            again = look()
+            if again is None:
+                raise SourceError(f"파일이 없습니다: {where}")
+            if tuple(again) == tuple(seen):
+                return str(again[0])
+            if waited >= SETTLE_LIMIT:
+                raise SourceError(
+                    f"파일({again[0]})이 {int(waited)}초 동안 계속 바뀌어 읽지 않았습니다. "
+                    "원천의 내보내기가 아직 쓰는 중일 수 있습니다. 끝난 후 다시 실행하세요."
+                )
+            seen = again
+
+    def _columns(self, rows: Sequence[Any]) -> Mapping[str, str]:
+        """`columns: "*"` 면 **모든 행의 칸을 모은다**(처음 본 차례로). 첫 행만 보면 JSON 의
+        뒤 행에만 있는 칸이 빠졌다(2026-12-13 점검). 어느 행에서든 목록 · 객체인 칸은 뺀다."""
+        if self.source.columns != "*":
+            assert isinstance(self.source.columns, Mapping)
+            return self.source.columns
+        seen: dict[str, None] = {}
+        nested: set[str] = set()
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            for key, value in row.items():
+                if isinstance(value, (dict, list)):
+                    nested.add(str(key))
+                else:
+                    seen.setdefault(str(key), None)
+        return {key: key for key in seen if key not in nested}
 
     def _records(self, row: Any, columns: Mapping[str, str]) -> list[SourceRecord]:
         source = self.source
@@ -504,7 +544,7 @@ class FileAdapter:
         if self._format(name) == "parquet":
             return self._fetch_parquet(raw, limit)
         _name, digest, rows = self._parsed(name, hashlib.sha256(raw).hexdigest(), raw)
-        columns = self._columns(rows[0]) if rows else {}
+        columns = self._columns(rows)
         if limit and len(rows) > limit:
             records = [one for row in rows[:limit] for one in self._records(row, columns)]
             return Fetched(records=records, complete=False)
@@ -522,7 +562,7 @@ class FileAdapter:
             if limit and seen >= limit:
                 return Fetched(records=records, complete=False)
             if columns is None:
-                columns = self._columns(row)
+                columns = self._columns([row])  # Parquet 은 칸이 스키마로 같다
             records.extend(self._records(row, columns))
         return Fetched(
             records=records, watermark=f"sha256:{digest[:16]}", complete=True, full=True
@@ -554,3 +594,11 @@ class FileAdapter:
             }
         name, digest, rows = self._parsed(name, hashlib.sha256(raw).hexdigest(), raw)
         return {"file": name, "sha256": digest[:16], "rows": len(rows), **suggest(rows)}
+
+
+def _newest(listing: Sequence[tuple[Any, ...]], pattern: str) -> tuple[Any, ...] | None:
+    """폴더 목록에서 이름이 맞는 것 중 가장 늦게 바뀐 것 — 없으면 None."""
+    found = [
+        one for one in listing if fnmatch.fnmatchcase(str(one[0]).lower(), pattern.lower())
+    ]
+    return max(found, key=lambda one: one[1]) if found else None
