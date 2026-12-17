@@ -48,6 +48,9 @@ describe('허용 주소', () => {
     expect(source.getByText('plm-odata.corp.local')).toBeInTheDocument()
     const target = within(screen.getByTestId('allowed-target'))
     expect(target.getByText('jvhub.corp.local:8040')).toBeInTheDocument()
+    // 화면은 받은 목록을 그린 **뒤에** 입력란을 채운다(useEffect). 채우기 전에 고치면 그 값이 덮여
+    // CI 에서 가끔 빈 목록이 저장됐다(2026-12-17) — 채운 것을 본 뒤에 고친다.
+    await waitFor(() => expect(source.getByRole('textbox')).toHaveValue('mes-api.corp.local'))
     const field = target.getByRole('textbox')
     fireEvent.change(field, { target: { value: 'mfghub.corp.local:8040\n\n, other:1' } })
     fireEvent.click(screen.getByRole('button', { name: '저장' }))
