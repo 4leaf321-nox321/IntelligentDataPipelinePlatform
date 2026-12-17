@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 from pathlib import Path
 from typing import Any
 
@@ -130,6 +131,133 @@ def test_다음_실행은_바뀐_것과_사라진_것만_보낸다(tmp_path: Pat
     # 결과는 틀의 도구가 그대로 받는 실행 폴더다 — 보내기 전 검사를 통과한다.
     report = sp.pipeline.validate(sp.pipeline.load(send.run))
     assert report.errors == [], report.errors
+
+
+def test_기준에_없는_객체는_사용_중지를_푸는_상태를_싣는다(
+    tmp_path: Path, recipe: Path
+) -> None:
+    """원천에서 지웠다 되살린 행 — 지난 삭제 반영으로 대상에 사용 중지로 남았다. 상태를 안
+    실으면 대상은 같은 칸의 줄을 「그대로」 로 보고 사용 중지를 풀지 않는다(SP 0.4.121 로 확인,
+    2026-12-18). 바뀐 줄 · 선에는 싣지 않는다."""
+    mirror = Mirror([_model("M1", "갤럭시", "A"), _model("M2", "갤럭시 엣지", "B", "M1")])
+    first = convert(mirror, recipe, tmp_path / "run-1", work=tmp_path / "work").run
+    sent = delta(None, first, tmp_path / "send-1", source="plm")
+    assert {str(row["key"]): row.get("status") for row in _rows(sent.run, "objects")} == {
+        "M1": "active",
+        "M2": "active",
+    }
+    assert all("status" not in row for row in _rows(sent.run, "relations"))
+
+    mirror.apply(Fetched(records=[SourceRecord(key="M2", deleted=True)]))
+    gone = convert(mirror, recipe, tmp_path / "run-2", work=tmp_path / "work").run
+    mirror.apply(
+        Fetched(records=[_model("M2", "갤럭시 엣지", "B", "M1"), _model("M1", "갤럭시", "B")])
+    )
+    back = convert(mirror, recipe, tmp_path / "run-3", work=tmp_path / "work").run
+    again = delta(gone, back, tmp_path / "send-3", source="plm")
+
+    counts = again.objects["plm_model"]
+    assert (counts.created, counts.changed) == (1, 1)
+    assert {str(row["key"]): row.get("status") for row in _rows(again.run, "objects")} == {
+        "M1": None,  # 기준에 있던 객체의 바뀐 줄 — 상태는 건드리지 않는다
+        "M2": "active",
+    }
+    report = sp.pipeline.validate(sp.pipeline.load(again.run))
+    assert report.errors == [], report.errors
+
+
+def test_같은_관계_종류를_두_절에_적어도_선이_사라지지_않는다(tmp_path: Path) -> None:
+    """관계 파일은 `relations/<관계 종류>.json` 이다. 같은 종류를 출발 타입만 달리(또는 도착
+    열만 달리) 두 절에 적으면 두 절이 같은 파일에 써서 **나중 것이 앞의 것을 말없이
+    덮었다**(SP 틀 v0.4.110 이 고친 것). 종류가 겹치면 이름에 출발 타입을, 출발 타입까지
+    같으면 `-2` 를 붙인다."""
+    body = {
+        **RECIPE,
+        "types": [
+            *RECIPE["types"],
+            {"type_slug": "plm_site", "key": {"column": "SITE"}, "label": {"column": "SITE"}},
+        ],
+        "relations": [
+            *RECIPE["relations"],
+            {
+                "relation": "plm_derived_from",
+                "type_slug": "plm_site",
+                "src": {"key_of": "plm_site"},
+                "dst": {"column": "MODEL_ID"},
+            },
+            {
+                "relation": "plm_derived_from",
+                "type_slug": "plm_model",
+                "src": {"key_of": "plm_model"},
+                "dst": {"column": "ALT"},
+            },
+        ],
+    }
+    recipe = tmp_path / "twice.table.json"
+    recipe.write_text(json.dumps(body, ensure_ascii=False), encoding="utf-8")
+    rows = [("M1", "", "", "S1"), ("M2", "M1", "M3", "S1"), ("M3", "", "M1", "S2")]
+    mirror = Mirror(
+        [
+            SourceRecord(
+                key=key,
+                values={
+                    "MODEL_ID": key,
+                    "MODEL_NAME": key,
+                    "KIND": "A",
+                    "BASE": base,
+                    "ALT": alt,
+                    "SITE": site,
+                },
+            )
+            for key, base, alt, site in rows
+        ]
+    )
+    made = convert(mirror, recipe, tmp_path / "run-1", work=tmp_path / "work")
+    assert made.clean, made.report
+    names = sorted(path.name for path in (made.run / "relations").glob("*.json"))
+    assert names == [
+        "plm_derived_from--plm_model-2.json",
+        "plm_derived_from--plm_model.json",
+        "plm_derived_from--plm_site.json",
+    ]
+    edges = {(str(row["src"]), str(row["dst"])) for row in _rows(made.run, "relations")}
+    assert edges == {
+        ("M2", "M1"),  # 모델 → 원 모델
+        ("S1", "M1"),  # 시험장 → 모델
+        ("S1", "M2"),
+        ("S2", "M3"),
+        ("M2", "M3"),  # 모델 → 다른 열의 모델
+        ("M3", "M1"),
+    }
+    sent = delta(None, made.run, tmp_path / "send-1", source="plm")
+    assert sent.relations["plm_model"].created == 3 and sent.relations["plm_site"].created == 3
+    report = sp.pipeline.validate(sp.pipeline.load(sent.run))
+    assert report.errors == [], report.errors
+
+    # 고치기 전의 출력이 기준이면 — 마지막 절만 `plm_derived_from.json` 에 남아 있었다. 비교는
+    # 파일 이름이 아니라 출발 타입으로 묶으므로, 잃었던 선만 새로 가고 사라지는 것은 없다.
+    old = tmp_path / "run-old"
+    shutil.copytree(made.run, old)
+    for path in (old / "relations").glob("*.json"):
+        path.unlink()
+    last = {
+        "type_slug": "plm_model",
+        "rows": [
+            r
+            for r in _rows(made.run, "relations")
+            if (r["src"], r["dst"]) in {("M2", "M3"), ("M3", "M1")}
+        ],
+    }
+    (old / "relations" / "plm_derived_from.json").write_text(
+        json.dumps(last, ensure_ascii=False), encoding="utf-8"
+    )
+    healed = delta(old, made.run, tmp_path / "send-2", source="plm")
+    assert (healed.relations["plm_model"].created, healed.relations["plm_model"].gone) == (
+        1,
+        0,
+    )
+    assert healed.relations["plm_site"].created == 3
+    assert healed.objects["plm_model"].changed == 0
 
 
 def test_빈_칸은_바뀐_것이_아니고_비워진_칸은_지우기로_보낸다(

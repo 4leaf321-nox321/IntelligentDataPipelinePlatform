@@ -612,3 +612,204 @@ def test_읽는_사이에_적용이_시작되면_읽은_것을_버린다(tmp_pat
     assert work.read_json(reconcile.REPORT) is None
     # 아직 적용하는 중이면 보정 계획도 미룬다.
     assert resync(pipeline, work, Racing({"plm_model": SAME}, {}), fake).status == "waiting"
+
+
+# --- 관계 대조(2026-12-18) -------------------------------------------------------------------
+
+
+class _Edges(FakeReader):
+    """관계까지 주는 대상 — 코어 API 의 `shape=sp` 줄(쌍마다 기간 전부)."""
+
+    def __init__(
+        self,
+        edges: list[dict[str, Any]],
+        kinds: dict[str, set[str]] | None = None,
+        owner: str = "plm",
+    ) -> None:
+        super().__init__({"plm_model": SAME}, {"plm_model": "plm"})
+        self.lines = edges
+        self.kinds = {"plm_model": {"plm_derived_from"}} if kinds is None else kinds
+        self.owner = owner
+
+    def edge_kinds(self) -> dict[str, set[str]] | None:
+        return self.kinds
+
+    def relation_types(self) -> dict[str, dict[str, Any]]:
+        return {
+            "plm_derived_from": {"managed_by": self.owner, "src_type_slugs": ["plm_model"]}
+        }
+
+    def edges(self, type_slug: str) -> list[dict[str, Any]]:
+        return self.lines if type_slug == "plm_model" else []
+
+
+def _edge(
+    src: str, dst: str, *periods: dict[str, Any], deleted: bool = False
+) -> dict[str, Any]:
+    return {
+        "src": src,
+        "relation": "plm_derived_from",
+        "dst": dst,
+        "dst_type": "plm_model",
+        "deleted": deleted,
+        "periods": list(periods) or [{"valid_from": None, "valid_to": None}],
+    }
+
+
+def test_관계도_견줘_빠짐과_대상에만을_가른다(tmp_path: Path) -> None:
+    pipeline, work, fake = _applied(tmp_path)
+    same = compare(pipeline, work, _Edges([_edge("M2", "M1")]), fake)
+    assert same.drift == 0 and "일치합니다(객체 3건 · 관계 1건)" in same.summary()
+
+    lines = [
+        _edge("M3", "M1"),  # 누가 이은 것
+        _edge("M2", "M1", {"valid_from": "2026-03-01", "valid_to": None}),  # 기간이 다른 선
+        _edge("M3", "M2", deleted=True),  # 끊긴 선 — 셈에서 뺀다
+    ]
+    report = compare(pipeline, work, _Edges(lines), fake)
+    edges = report.relations["plm_model"]
+    assert edges.missing == ["M2 -plm_derived_from-> M1"]
+    assert edges.extra == [
+        "M2 -plm_derived_from-> M1 (2026-03-01~)",
+        "M3 -plm_derived_from-> M1",
+    ]
+    assert edges.managed == ["plm_derived_from"] and edges.rows == 1 and edges.cut == 2
+    assert "관계 누락 1 · 대상에만 있는 관계 2" in report.summary()
+    # 파일에는 끊을 선(무덤)을 남기지 않는다 — 보정 계획은 늘 다시 견준다.
+    saved = Report.from_json(work.read_json(reconcile.REPORT))
+    assert saved.relations["plm_model"].extra == edges.extra
+    assert saved.relations["plm_model"].graves == [] and saved.relations["plm_model"].cut == 2
+    sampled = report.to_json(sample=1)["relations"]["plm_model"]
+    assert sampled["extra"] == edges.extra[:1] and sampled["counts"]["extra"] == 2
+
+
+def test_보정_계획은_빠진_선을_다시_보내고_잠긴_종류의_대상에만은_그_기간만_끊는다(
+    tmp_path: Path,
+) -> None:
+    pipeline, work, fake = _applied(tmp_path)
+    lines = [_edge("M3", "M1", {"valid_from": "2026-03-01", "valid_to": "2026-06-30"})]
+    outcome = resync(pipeline, work, _Edges(lines), fake)
+    assert outcome.status == "planned", outcome.message
+    sent = fake.previews[-1]
+    edges = json.loads((sent / "relations" / "plm_model.json").read_text(encoding="utf-8"))
+    assert [(row["src"], row["dst"]) for row in edges["rows"]] == [("M2", "M1")]
+    graves = json.loads((sent / "tombstones.json").read_text(encoding="utf-8"))
+    assert graves == {
+        "objects": [],
+        "relations": [
+            {
+                "type_slug": "plm_model",
+                "src": "M3",
+                "relation": "plm_derived_from",
+                "dst": "M1",
+                "dst_type": "plm_model",
+                "valid_from": "2026-03-01",
+                "valid_to": "2026-06-30",
+                "period": True,
+            }
+        ],
+    }
+    assert outcome.counts["relations"]["plm_model"] == {
+        "created": 1,
+        "changed": 0,
+        "unchanged": 0,
+        "gone": 1,
+    }
+
+
+def test_잠기지_않은_관계_종류의_대상에만은_끊지_않는다(tmp_path: Path) -> None:
+    pipeline, work, fake = _applied(tmp_path)
+    reader = _Edges([_edge("M2", "M1"), _edge("M3", "M1")], owner="")
+    outcome = resync(pipeline, work, reader, fake)
+    assert outcome.status == "nothing" and "사람이 판단합니다" in outcome.message
+    edges = reconcile.last_report(work).relations["plm_model"]  # type: ignore[union-attr]
+    assert edges.extra == ["M3 -plm_derived_from-> M1"] and edges.cut == 0
+
+
+def test_옛_SP_거나_코어로_안_열린_관계_종류는_견주지_않고_알린다(tmp_path: Path) -> None:
+    pipeline, work, fake = _applied(tmp_path)
+    old_reader = _Edges([])
+    old_reader.kinds = None  # type: ignore[assignment]
+    old = compare(pipeline, work, old_reader, fake)
+    assert not old.relations and "SP v0.4.78부터" in old.summary()
+
+    closed = compare(pipeline, work, _Edges([], kinds={"plm_model": set()}), fake)
+    edges = closed.relations["plm_model"]
+    assert edges.unchecked == ["plm_derived_from"] and not edges.missing
+    assert closed.drift == 0 and "코어로 공개되지 않아" in closed.summary()
+
+
+def test_관계를_못_읽어도_객체의_대조는_남는다(tmp_path: Path) -> None:
+    pipeline, work, fake = _applied(tmp_path)
+
+    class Broken(_Edges):
+        def edges(self, type_slug: str) -> list[dict[str, Any]]:
+            raise reconcile.ReconcileError(
+                "대상의 plm_model 관계를 코어 API로 조회하지 못했습니다(502)."
+            )
+
+    reader = Broken([])
+    reader.items = {"plm_model": [*SAME, _item("M9", "누가 만든 것", "양산")]}
+    report = compare(pipeline, work, reader, fake)
+    assert report.types["plm_model"].extra == ["M9"] and not report.relations
+    assert "관계는 대조하지 못했습니다(대상의 plm_model 관계를" in report.summary()
+    assert reconcile.last_report(work) is not None  # 보고서 · 이력에 남는다
+
+
+def test_선의_기간과_값은_모양이_달라도_같으면_같다() -> None:
+    assert (
+        reconcile.edge_text("A", "r", "B", "2026-03-01T00:00:00", "")
+        == reconcile.edge_text("A", "r", "B", "2026-03-01", None)
+        == "A -r-> B (2026-03-01~)"
+    )
+    assert reconcile._diff_edge(
+        {"evidence_note": "근거", "properties": {"qty": 2, "memo": ""}},
+        {"evidence_note": "다른 근거", "properties": {"qty": "2"}},
+    ) == ["evidence_note"]
+    assert reconcile._diff_edge(
+        {"evidence_note": None, "properties": {"qty": 3}}, {"properties": {}}
+    ) == ["qty"]
+    # 기준 출력의 선 — 관계 속성은 행의 `properties` 안에 있다(틀의 `RELATION_FIELDS`).
+    row = {"src": "A", "relation": "r", "dst": "B", "evidence_note": "근거"}
+    sent = reconcile._edge_values({**row, "properties": {"role": "주", "qty": 2}})
+    there = {"evidence_note": "근거", "properties": {"role": "주", "qty": "2"}}
+    assert reconcile._diff_edge(sent, there) == []
+    assert reconcile._diff_edge(sent, {**there, "properties": {"role": "부", "qty": 2}}) == [
+        "role"
+    ]
+    assert reconcile._edge_values(row)["properties"] == {}
+
+
+def test_코어의_선은_기간_전부를_커서로_읽는다(monkeypatch: Any) -> None:
+    from relay_core import sp
+
+    asked: list[str] = []
+
+    def send(_server: str, method: str, url: str, *_a: Any, **_k: Any) -> Any:
+        path = url.split("sp.test", 1)[1]
+        asked.append(path)
+        if path == "/api/core":
+            return 200, {
+                "shapes": ["core", "sp"],
+                "types": [{"slug": "plm_model", "relations": ["plm_derived_from"]}],
+            }
+        if path.startswith("/api/core/plm_model/relations?limit=2000&shape=sp"):
+            if "cursor=" not in path:
+                return 200, {"items": [_edge("M2", "M1")], "next": "c 1"}
+            return 200, {"items": [_edge("M3", "M1")], "next": None}
+        return 404, {}
+
+    monkeypatch.setattr(sp.pipeline, "_send", send)
+    lister = reconcile.TargetReader(_pipeline(Path("/tmp"), []).target)
+    assert lister.edge_kinds() == {"plm_model": {"plm_derived_from"}}
+    assert [one["src"] for one in lister.edges("plm_model")] == ["M2", "M3"]
+    assert "/api/core/plm_model/relations?limit=2000&shape=sp&cursor=c%201" in asked
+    assert asked.count("/api/core") == 1  # 카탈로그는 한 번만 묻는다
+    lister.core_types()
+    assert asked.count("/api/core") == 1
+
+    def old(_server: str, method: str, url: str, *_a: Any, **_k: Any) -> Any:
+        return 200, {"types": [{"slug": "plm_model"}]}  # 0.4.77 까지 — shapes 가 없다
+
+    monkeypatch.setattr(sp.pipeline, "_send", old)
+    assert reconcile.TargetReader(_pipeline(Path("/tmp"), []).target).edge_kinds() is None

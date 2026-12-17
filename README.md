@@ -89,23 +89,26 @@ cd backend
 .venv/bin/python -m relay_core.cli trace <정의.json> --type T --key K   # 값의 출처(원천 행 · 규칙 · 대조)
 ```
 
-화면의 「지금 실행」 · 「적용」 · 「대조」 와 타이머가 같은 함수를 작업으로 부른다. **대조**는 대상 SP 에
-지금 있는 것을 지난번 적용된 출력과 견준다(빠짐 · 안 씀 · 다름 · 대상에만) — 타이머가 정의의 `reconcile`(요일 ·
-며칠마다 · 시각, 없으면 `RELAY_RECONCILE_DAYS`(기본 7)일마다 `RELAY_RECONCILE_AT`(03:00))대로, 같은 파이프라인의
-실행 · 적용이 끝난 뒤에 넣고, 어긋나면 홈 「남은 일」 이 말한다. 대상 목록은 커서로 2,000개씩 흘려 읽는다. 정의는 `RELAY_PIPELINES_DIR`(운영
-`<DATA_DIR>/relay/pipelines`), 비밀은 정의에 적지 않고 `token_env` 의 환경 변수로.
+화면의 [즉시 실행], [적용], [대조]와 타이머가 같은 함수를 작업으로 부른다. **대조**는 대상 SP에 지금 있는 것을
+기준 출력(지난번 적용된 출력)과 비교한다. 객체는 누락, 사용 중지, 값 불일치, 대상에만 존재로, 관계는 누락, 값
+불일치, 대상에만 존재로 센다(관계는 대상이 코어 API로 기간 전체를 줄 때, SP v0.4.78 이상). 타이머가 정의의
+`reconcile`(요일, 며칠마다, 시각. 없으면 `RELAY_RECONCILE_DAYS`(기본 7)일마다 `RELAY_RECONCILE_AT`(03:00))대로 같은
+파이프라인의 실행, 적용이 끝난 뒤에 넣고, 불일치가 있으면 홈의 '확인 필요'에 표시된다. 대상 목록은 커서로 2,000개씩
+흘려 읽는다. 정의는 `RELAY_PIPELINES_DIR`(운영 `<DATA_DIR>/relay/pipelines`)에 두고, 인증 정보는 정의에 적지 않고
+`token_env`의 환경 변수로 준다.
 
 **MCP(8082)** — `mcp_server/`(별도 venv). AI(Claude Desktop)가 사용자의 PAT 로 붙어 **원천을 탐색하고**
-(어댑터 — REST · OData · 파일(CSV · Excel · JSON · Parquet — 서버 폴더 · 공유 폴더 `smb://` · SFTP · URL) · XML/SOAP · Kafka
-토픽(구독) · 보내 주는 원천(JSON · Parquet) — 원천은 API · 파일 · 토픽으로만 받고 DB 에 바로 붙지 않는다), 파이프라인 정의와 레시피를 **짓고 시험**한다. API 지침서(OpenAPI · `$metadata` · WSDL)를
-읽고(`source_spec`) 주소 · 원천 이름 · 대상 타입만으로 정의 · 레시피 초안과 시험을 한 번에 만든다(`pipeline_scaffold`).
-사람은 비밀(토큰 · 비밀번호)을 화면 「중계 › 비밀」 에서 넣고, 사용 · 적용을 화면에서 한다. 붙이는 법은 화면 「내 정보 › AI 도구 연결」.
+(어댑터: REST, OData, 파일(CSV, Excel, JSON, Parquet. 서버 폴더, 공유 폴더 `smb://`, SFTP, URL), XML/SOAP, Kafka
+토픽(구독), 푸시 원천(JSON, Parquet). 원천은 API, 파일, 토픽으로만 수신하고 DB에 직접 연결하지 않는다), 파이프라인 정의와
+레시피를 **작성하고 테스트**한다. API 명세(OpenAPI, `$metadata`, WSDL)를 분석하고(`source_spec`) 주소, 원천 이름, 대상
+타입만으로 정의, 레시피 초안과 테스트를 한 번에 만든다(`pipeline_scaffold`). 사람은 인증 정보(토큰, 비밀번호)를 화면
+[중계] › [인증 정보]에서 입력하고, 사용, 적용을 화면에서 한다. 연결 방법은 화면 [내 정보] › [AI 도구 연결].
 
-정의는 두 곳에 있을 수 있다 — `RELAY_PIPELINES_DIR` 의 파일, 그리고 DB 의 **정의 판**(MCP 가 지은 것). 같은
-slug 면 사용 중인 판이 이긴다. AI 요청이 닿을 수 있는 곳은 `RELAY_SOURCE_HOSTS`(주소) · `RELAY_FILE_ROOTS`(파일
+정의는 두 곳에 있을 수 있다. `RELAY_PIPELINES_DIR`의 파일, 그리고 DB의 **정의 버전**(MCP가 작성한 것)이다. 같은
+slug면 사용 중인 버전이 우선한다. AI 요청이 닿을 수 있는 곳은 `RELAY_SOURCE_HOSTS`(주소) · `RELAY_FILE_ROOTS`(파일
 폴더, 운영 `<DATA_DIR>/relay/drop`)로 막는다.
 
-## SP 정제 도구의 판 올리기
+## SP 정제 도구의 버전 올리기
 
 ```bash
 scripts/sync_sp_pipeline.sh v0.4.80      # SP 저장소(../StandardPlatform)의 그 태그에서

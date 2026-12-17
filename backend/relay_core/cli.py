@@ -96,6 +96,14 @@ def main(argv: list[str] | None = None) -> int:
                         f"  {slug}: 누락 {one.missing[:5]} · 사용 중지 {one.deprecated[:5]} · "
                         f"값 불일치 {sorted(one.changed)[:5]} · 대상에만 존재 {one.extra[:5]}"
                     )
+            for slug, edges in report.relations.items():
+                if edges.drift:
+                    print(
+                        f"  {slug}의 관계: 누락 {edges.missing[:5]} · "
+                        f"값 불일치 {sorted(edges.changed)[:5]} · "
+                        f"대상에만 존재 {edges.extra[:5]}"
+                        + (f"(그중 끊을 것 {edges.cut})" if edges.extra else "")
+                    )
             return 2 if report.problems else (1 if report.drift else 0)
         if args.command == "reconcile":
             outcome = reconcile.resync(pipeline, work)

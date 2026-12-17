@@ -708,6 +708,9 @@ def test_되풀이할_수_없는_레시피는_까닭과_함께_전체로_간다(
     assert reason in incremental._refused_recipe({"types": [one]})
     twice = {"types": [{"type_slug": "t", "key": {"column": "K"}}] * 2}
     assert "두 번" in incremental._refused_recipe(twice)
+    # 같은 관계 종류를 출발 타입만 달리 두 절에 — 전체 변환이 파일 이름을 가른다(`edge_files`).
+    edges = [{"relation": "r", "type_slug": "a"}, {"relation": "r", "type_slug": "b"}]
+    assert "두 번" in incremental._refused_recipe({"relations": edges})
     broken = tmp_path / "broken.table.json"
     broken.write_text('{"format": "sp-table/1", "types": [1]}', encoding="utf-8")
     assert incremental.eligible_recipe(replace(_pipeline(tmp_path), recipe=broken))

@@ -23,7 +23,7 @@ import json
 import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import IO, Any
 
 from relay_core import bundle, sp
 from relay_core.diff import _edge_id, _rows_by_type, write_batches
@@ -72,19 +72,113 @@ class Split:
 
 
 @dataclass
+class _Open:
+    """조각 안에서 쓰는 중인 타입 하나 — 지금 파일 · 그 파일의 줄 수 · 연 파일 수."""
+
+    handle: IO[str]
+    rows: int = 0
+    files: int = 1
+
+
 class _Part:
-    objects: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
-    relations: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
-    graves: dict[str, list[dict[str, Any]]] = field(
-        default_factory=lambda: {"objects": [], "relations": []}
-    )
-    used: int = _HEAD
-    edges: int = 0
+    """조각 하나 — **줄은 오는 대로 디스크에 쓴다**(2026-12-18). 타입마다 파일을 열어 두고
+    5,000줄(`MAX_ROWS`)마다 다음 파일로, 무덤은 임시 파일에 이어 쓰다가 닫을 때 한 파일로.
+    메모리에는 줄 하나만 든다 — 예전에는 조각 전체(상한 `limit`)를 줄 객체로 들었다가 차면
+    썼다. 파이썬 객체는 JSON 보다 몇 배 커서 조각 상한 64MB 면 그것만 400MB 를 넘었다(60만
+    모델 첫 적재, 상한 8MB 는 93MB)."""
+
+    def __init__(self, folder: Path, workspaces: dict[str, Any]) -> None:
+        self.folder = folder
+        self.workspaces = workspaces
+        self.used = _HEAD
+        self.edges = 0
+        self.order: dict[str, list[str]] = {
+            sp.pipeline.OBJECTS_DIR: [],
+            sp.pipeline.RELATIONS_DIR: [],
+        }
+        self.open: dict[tuple[str, str], _Open] = {}
+        self.graves: dict[str, _Open] = {}
+        self.started = False
 
     @property
     def empty(self) -> bool:
-        graves = self.graves["objects"] or self.graves["relations"]
-        return not (self.objects or self.relations or graves)
+        return not self.open and not self.graves
+
+    def _start(self) -> None:
+        if self.started:
+            return
+        if self.folder.exists():
+            shutil.rmtree(self.folder)
+        self.folder.mkdir(parents=True)
+        self.started = True
+
+    def _file(self, kind: str, slug: str, number: int) -> IO[str]:
+        (self.folder / kind).mkdir(exist_ok=True)
+        handle = (self.folder / kind / f"{slug}-{number:03d}.json").open("w", encoding="utf-8")
+        head: dict[str, Any] = {"type_slug": slug}
+        if kind == sp.pipeline.OBJECTS_DIR:
+            head["workspace_slug"] = self.workspaces.get(slug)
+        handle.write(json.dumps(head, ensure_ascii=False)[:-1] + ', "rows": [\n')
+        return handle
+
+    def row(self, kind: str, slug: str, row: dict[str, Any]) -> None:
+        self._start()
+        one = self.open.get((kind, slug))
+        if one is None:
+            self.order[kind].append(slug)
+            one = self.open[(kind, slug)] = _Open(self._file(kind, slug, 1))
+        elif one.rows == int(sp.pipeline.MAX_ROWS):
+            one.handle.write("\n]}\n")
+            one.handle.close()
+            one.files += 1
+            one.handle, one.rows = self._file(kind, slug, one.files), 0
+        one.handle.write((",\n" if one.rows else "") + json.dumps(row, ensure_ascii=False))
+        one.rows += 1
+
+    def grave(self, kind: str, grave: dict[str, Any]) -> None:
+        self._start()
+        one = self.graves.get(kind)
+        if one is None:
+            handle = (self.folder / f".{kind}.graves").open("w", encoding="utf-8")
+            one = self.graves[kind] = _Open(handle)
+        one.handle.write((",\n" if one.rows else "") + json.dumps(grave, ensure_ascii=False))
+        one.rows += 1
+
+    def close(self, manifest: dict[str, Any], number: int) -> None:
+        """파일을 닫고 머리 · 무덤을 쓴다. 한 파일뿐인 타입은 `<slug>.json` 으로
+        (`write_batches` 와 같은 이름). 조각 수는 다 나눈 뒤에 적는다(`_number`)."""
+        for (kind, slug), one in self.open.items():
+            one.handle.write("\n]}\n")
+            one.handle.close()
+            if one.files == 1:
+                base = self.folder / kind
+                (base / f"{slug}-001.json").rename(base / f"{slug}.json")
+        head = dict(manifest)
+        for kind in (sp.pipeline.OBJECTS_DIR, sp.pipeline.RELATIONS_DIR):
+            present = self.order[kind]
+            head[f"{kind}_order"] = [
+                slug for slug in manifest.get(f"{kind}_order") or [] if slug in present
+            ] or present
+        head["title"] = f"{manifest.get('title') or '번들'} — 분할 번들 {number}/0"
+        head["part"] = {"number": number, "total": 0}
+        (self.folder / sp.pipeline.MANIFEST).write_text(
+            json.dumps(head, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        if not self.graves:
+            return
+        with (self.folder / sp.pipeline.TOMBSTONES).open("w", encoding="utf-8") as out:
+            out.write("{")
+            for index, kind in enumerate(("objects", "relations")):
+                out.write((", " if index else "") + json.dumps(kind) + ": [\n")
+                stash = self.graves.get(kind)
+                if stash is not None:
+                    stash.handle.close()
+                    temp = self.folder / f".{kind}.graves"
+                    with temp.open(encoding="utf-8") as source:
+                        shutil.copyfileobj(source, out)
+                    temp.unlink()
+                out.write("\n]")
+            out.write("}\n")
 
 
 def split(send: Path, limit: int, max_edges: int | None = None) -> Split:
@@ -92,8 +186,9 @@ def split(send: Path, limit: int, max_edges: int | None = None) -> Split:
     `send/parts/` 에 조각을 만든다.
 
     **흘려서** 한다(2026-11-08) — 지문 · 크기는 묶음 파일을 하나씩 읽어 재고(`bundle.payload`,
-    틀의 지문과 바이트까지 같다), 조각은 차는 대로 디스크에 쓴다. 메모리에는 조각 하나(상한
-    `limit`)와 파일 하나만 든다 — 예전에는 묶음 전체를 들었다(첫 적재 100만 행에 GB)."""
+    틀의 지문과 바이트까지 같다), 조각의 줄은 오는 대로 디스크에 쓴다(`_Part`). 메모리에는
+    묶음 파일 하나(5,000줄)만 든다 — 예전에는 묶음 전체를(첫 적재 100만 행에 GB), 그다음에는
+    조각 하나를 들었다."""
     max_edges = MAX_EDGES if max_edges is None else max_edges
     disk, edge_files = on_disk(send)
     if disk <= limit and edge_files <= 1 and max_edges >= sp.pipeline.MAX_ROWS:
@@ -107,19 +202,22 @@ def split(send: Path, limit: int, max_edges: int | None = None) -> Split:
     relations = bundle.batches(send, sp.pipeline.RELATIONS_DIR, manifest)
     workspaces = {one.type_slug: one.workspace_slug for one in objects}
     folders: list[Path] = []
-    current = _Part()
+
+    def fresh() -> _Part:
+        return _Part(send / PARTS / f"{len(folders) + 1:03d}", workspaces)
+
+    current = fresh()
 
     def flush() -> None:
         nonlocal current
         if current.empty:
             return
-        folder = send / PARTS / f"{len(folders) + 1:03d}"
-        _write(folder, manifest, current, workspaces, len(folders) + 1, 0)
+        current.close(manifest, len(folders) + 1)
         for name in (sp.pipeline.ONTOLOGY, sp.pipeline.UNRESOLVED):
             if (send / name).exists():
-                shutil.copyfile(send / name, folder / name)
-        folders.append(folder)
-        current = _Part()
+                shutil.copyfile(send / name, current.folder / name)
+        folders.append(current.folder)
+        current = fresh()
 
     def put(cost: int, edge: bool = False) -> _Part:
         full = current.used + cost > limit or (edge and current.edges >= max_edges)
@@ -132,17 +230,17 @@ def split(send: Path, limit: int, max_edges: int | None = None) -> Split:
     for batch in objects:  # 차례는 `objects_order` 그대로(틀의 load 와 같이)
         for row in batch.rows():
             if isinstance(row, dict):
-                part = put(_size(_sent(row)) + 1)
-                part.objects.setdefault(batch.type_slug, []).append(row)
+                put(_size(_sent(row)) + 1).row(sp.pipeline.OBJECTS_DIR, batch.type_slug, row)
     for batch in relations:
         for row in batch.rows():
             if isinstance(row, dict):
                 part = put(_size(_sent(row)) + 1, edge=True)
-                part.relations.setdefault(batch.type_slug, []).append(row)
+                part.row(sp.pipeline.RELATIONS_DIR, batch.type_slug, row)
     graves = _graves(send)
     for kind in ("objects", "relations"):
         for grave in graves.get(kind) or []:
-            put(_size(grave) + 1).graves[kind].append(grave)
+            put(_size(grave) + 1).grave(kind, grave)
+    del graves
     flush()
     for number, folder in enumerate(folders, start=1):
         _number(folder, manifest, number, len(folders))
@@ -170,37 +268,6 @@ def _number(folder: Path, manifest: dict[str, Any], number: int, total: int) -> 
     head["title"] = f"{manifest.get('title') or '번들'} — 분할 번들 {number}/{total}"
     head["part"] = {"number": number, "total": total}
     file.write_text(json.dumps(head, ensure_ascii=False, indent=2), encoding="utf-8")
-
-
-def _write(
-    folder: Path,
-    manifest: dict[str, Any],
-    part: _Part,
-    workspaces: dict[str, Any],
-    number: int,
-    total: int,
-) -> None:
-    if folder.exists():
-        shutil.rmtree(folder)
-    folder.mkdir(parents=True)
-    objects = write_batches(folder, sp.pipeline.OBJECTS_DIR, part.objects, workspaces)
-    relations = write_batches(folder, sp.pipeline.RELATIONS_DIR, part.relations, {})
-    head = dict(manifest)
-    head["objects_order"] = [
-        slug for slug in manifest.get("objects_order") or [] if slug in objects
-    ] or objects
-    head["relations_order"] = [
-        slug for slug in manifest.get("relations_order") or [] if slug in relations
-    ] or relations
-    head["title"] = f"{manifest.get('title') or '번들'} — 분할 번들 {number}/{total}"
-    head["part"] = {"number": number, "total": total}
-    (folder / sp.pipeline.MANIFEST).write_text(
-        json.dumps(head, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
-    if part.graves["objects"] or part.graves["relations"]:
-        (folder / sp.pipeline.TOMBSTONES).write_text(
-            json.dumps(part.graves, ensure_ascii=False, indent=2), encoding="utf-8"
-        )
 
 
 def _grave_edge(grave: dict[str, Any]) -> tuple[Any, ...]:

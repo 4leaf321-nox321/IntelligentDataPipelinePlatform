@@ -55,6 +55,13 @@ class Delta:
 #: SP 의 「지우기」 표기 — 빈 값(`null` · `""`)은 「안 보냄」 이라 옛 값이 남는다(지침서 §7).
 CLEAR = "\\null"
 
+#: 기준에 없는 객체의 줄에 싣는 상태. 대상에는 같은 식별자의 객체가 **사용 중지로** 남아
+#: 있을 수 있다 — 원천에서 지웠다 되살린 행(지난 삭제 반영의 무덤), 기준을 잃은 뒤의 첫 적재.
+#: 상태를 안 실으면 대상은 같은 칸의 줄을 「그대로」 로 보고 사용 중지를 풀지 않는다(SP 0.4.121
+#: 로 확인, 2026-12-18). 원천이 정본이다 — 원천에 있는 행의 객체는 쓰는 것이다(대조의 「안
+#: 씀」 보정과 같은 칸). 이미 쓰는 객체에는 바뀌는 것이 없다(「그대로」).
+REVIVE = {"status": "active"}
+
 
 def _empty(value: Any) -> bool:
     return value is None or value == "" or value == []
@@ -266,6 +273,8 @@ def compare_rows(
             before = old.get(key)
             if before is None:
                 tally.created += 1
+                if objects and "status" not in row:
+                    row = {**row, **REVIVE}
             elif _clean(row) != before:
                 tally.changed += 1
                 if objects:

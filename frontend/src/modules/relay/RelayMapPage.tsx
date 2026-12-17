@@ -80,7 +80,7 @@ function Legend({ canRename }: { canRename: boolean }) {
       )}
       <li className="flex items-center gap-1">
         <StatusBadge kind="relay_reconcile" value="drift" />
-        N건 = 마지막 대조에서 대상 SP와 기준 출력이 다른 객체 수
+        N건 = 마지막 대조에서 대상 SP와 기준 출력이 다른 객체 · 관계 수
       </li>
     </ul>
   )

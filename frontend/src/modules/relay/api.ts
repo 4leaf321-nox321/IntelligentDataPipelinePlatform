@@ -194,6 +194,10 @@ export const DRIFT_LABEL: Record<DriftKind, string> = {
   extra: '대상에만 존재',
 }
 
+/** 관계 대조의 세 갈래 — 선에는 「사용 중지」 가 없다(끊기면 없는 것이다). */
+export const EDGE_DRIFT_KINDS = ['missing', 'changed', 'extra'] as const
+export type EdgeDriftKind = (typeof EDGE_DRIFT_KINDS)[number]
+
 /** 거꾸로 보기의 「마지막 대조에서」 — 어긋남 넷에 같음 · 견주지 못함을 더한다. */
 export function traceStateLabel(state: string): string {
   if (state in DRIFT_LABEL) return DRIFT_LABEL[state as DriftKind]
@@ -224,6 +228,26 @@ export type ReconcileType = {
   absent: boolean
 }
 
+/**
+ * 대조의 한 출발 타입의 관계(`relay_core/reconcile.EdgeDrift`). 선은 「출발 -관계-> 도착 (기간)」
+ * 글이다. 목록은 상세에서 갈래마다 앞의 20개까지(`counts` 가 참 건수다).
+ */
+export type ReconcileRelation = {
+  /** 기준의 선. */
+  rows: number
+  missing: string[]
+  /** {선: 다른 칸(근거 · 관계 속성)}. */
+  changed: Record<string, string[]>
+  extra: string[]
+  counts?: Record<EdgeDriftKind, number>
+  /** 「대상에만」 중 이 원천이 관리하는 관계 종류의 선 — 보정 계획이 끊는 수. */
+  cut?: number
+  /** 비교하지 못한 관계 종류 — 출발 또는 도착 타입이 코어로 공개되지 않았다. */
+  unchecked: string[]
+  /** 이 원천이 관리하는 관계 종류. */
+  managed: string[]
+}
+
 /** 대조 보고서(`relay_core/reconcile.Report.to_json`). */
 export type ReconcileReport = {
   at: string
@@ -239,6 +263,8 @@ export type ReconcileReport = {
   /** 대조는 됐지만 알릴 것 — 내보내기를 못 써 목록으로 읽은 까닭. `summary` 에도 붙는다. */
   notes?: string[]
   types: Record<string, ReconcileType>
+  /** 출발 타입마다 관계 — 관계를 비교하기 전(2026-12-18)의 보고서 · 비교하지 못한 대조에는 없다. */
+  relations?: Record<string, ReconcileRelation>
 }
 
 export function reconcileOf(detail: PipelineDetail): ReconcileReport | null {
@@ -264,22 +290,41 @@ export function driftShown(one: ReconcileType, kind: DriftKind): number {
   return kind === 'changed' ? Object.keys(one.changed ?? {}).length : (one[kind] ?? []).length
 }
 
+/** 관계 갈래의 참 건수 — `counts` 가 없으면 목록의 길이. */
+export function edgeCount(one: ReconcileRelation, kind: EdgeDriftKind): number {
+  const counted = one.counts?.[kind]
+  if (typeof counted === 'number') return counted
+  return edgeShown(one, kind)
+}
+
+export function edgeShown(one: ReconcileRelation, kind: EdgeDriftKind): number {
+  return kind === 'changed' ? Object.keys(one.changed ?? {}).length : (one[kind] ?? []).length
+}
+
 /** 본보기가 참 건수보다 적은 갈래가 있나 — 그러면 「전체 보고서」 를 권한다. */
 export function reportTruncated(report: ReconcileReport): boolean {
-  return Object.values(report.types ?? {}).some((one) =>
-    DRIFT_KINDS.some((kind) => driftShown(one, kind) < driftCount(one, kind)),
+  return (
+    Object.values(report.types ?? {}).some((one) =>
+      DRIFT_KINDS.some((kind) => driftShown(one, kind) < driftCount(one, kind)),
+    ) ||
+    Object.values(report.relations ?? {}).some((one) =>
+      EDGE_DRIFT_KINDS.some((kind) => edgeShown(one, kind) < edgeCount(one, kind)),
+    )
   )
 }
 
 /**
- * 보정 계획에 실을 것의 수 — 빠짐 · 안 씀 · 다름은 늘, 대상에만은 이 원천이 관리하는 타입만.
- * 0 이면 서버가 「실을 것이 없습니다」 로 끝낸다(대상에만 있는 것은 사람이 판단한다).
+ * 보정 계획에 실을 것의 수 — 빠짐 · 안 씀 · 다름은 늘, 대상에만은 이 원천이 관리하는 타입 · 관계
+ * 종류만. 0 이면 서버가 「실을 것이 없습니다」 로 끝낸다(대상에만 있는 것은 사람이 판단한다).
  */
 export function fixableCount(report: ReconcileReport): number {
   let sum = 0
   for (const one of Object.values(report.types ?? {})) {
     sum += driftCount(one, 'missing') + driftCount(one, 'deprecated') + driftCount(one, 'changed')
     if (one.managed) sum += driftCount(one, 'extra')
+  }
+  for (const one of Object.values(report.relations ?? {})) {
+    sum += edgeCount(one, 'missing') + edgeCount(one, 'changed') + (one.cut ?? 0)
   }
   return sum
 }

@@ -369,8 +369,9 @@ async def pipeline_run(ctx: Context, slug: str, full: bool = False) -> Any:
 
 @mcp.tool()
 async def pipeline_reconcile(ctx: Context, slug: str, plan: bool = False) -> Any:
-    """대조: 대상 SP의 **현재 객체**를 기준 출력(마지막으로 적용된 출력)과 비교합니다(작업,
-    대상은 조회만). 누락, 사용 중지, 값 불일치, 대상에만 존재를 집계합니다. `plan=True`이면
+    """대조: 대상 SP의 **현재 객체 · 관계**를 기준 출력(마지막으로 적용된 출력)과
+    비교합니다(작업, 대상은 조회만). 누락, 사용 중지, 값 불일치, 대상에만 존재를 집계합니다
+    (관계는 대상 SP v0.4.78부터, 코어로 공개된 타입 사이만). `plan=True`이면
     불일치 항목을 다시 전송하는 **보정 계획**(미리 보기)까지 생성합니다. 적용은 사람의 승인 후
     pipeline_apply로 합니다. 진행 상황은 job_status, 결과는 pipeline_reconcile_report로
     확인합니다. 대상 SP에서 계획을 적용하는 중이거나 같은 파이프라인의 실행 · 적용이 진행

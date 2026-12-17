@@ -28,7 +28,11 @@ relay 는 평소 자기 출력끼리만 견준다(`diff`) — 원천이 안 바�
 잠갔을 때만**(`managed_by == source`) 무덤으로 싣는다 — 안 잠긴 타입이면 사람이 만든 것일 수
 있다.
 
-선은 아직 따로 견주지 않는다 — 대상 API 가 관계 종류마다의 선 목록을 주지 않는다.
+**관계(선)도 견준다**(2026-12-18, `_compare_edges`) — 대상의 코어 API(`/api/core/{타입}/
+relations`, `shape=sp` — 쌍마다 기간 전부, SP v0.4.78 부터)로 출발 타입마다 읽는다. 양 끝
+타입이 코어로 열린 관계 종류만 견주고(못 견준 종류는 알린다), 빠짐 · 다름(근거 · 관계 속성) ·
+대상에만을 센다. 보정 계획은 빠짐 · 다름을 기준 그대로 다시 보내고, 대상에만 있는 선은 이
+원천이 잠근 관계 종류에서만 그 기간의 선을 끊는다.
 
 참조 칸은 코어 · 내보내기가 상대의 **식별자**로 준다 — 그러면 대상 객체를 타입마다 흘려
 견준다. 목록 API 는 상대의 id 로 준다 — 받은 객체(견주는 타입과 그 참조가 가리키는 타입)의 id →
@@ -122,6 +126,8 @@ class TargetReader:
         self.notice = ""
         self.slow = ""
         self._schema: dict[str, dict[str, Any]] | None = None
+        self._relation_types: dict[str, dict[str, Any]] = {}
+        self._core: dict[str, Any] | None = None
 
     @property
     def via(self) -> str:
@@ -132,7 +138,7 @@ class TargetReader:
         url = f"{self.target.server.rstrip('/')}{path}"
         try:
             status, body = sp.pipeline._send(
-                self.target.server, "GET", url, headers, None, who="대상 SP"
+                self.target.server, "GET", url, headers, None, who="대상"
             )
         except sp.pipeline.Stop as stop:
             raise ReconcileError(str(stop)) from None
@@ -199,16 +205,64 @@ class TargetReader:
         """타입마다 정의(`/api/ontology/schema` 의 types) — 못 읽으면 빈 것. 한 번만 묻는다."""
         if self._schema is None:
             status, body = self._get("/api/ontology/schema")
-            self._schema = (
-                {
+            found = body if status == 200 and isinstance(body, dict) else {}
+
+            def by_slug(items: Any) -> dict[str, dict[str, Any]]:
+                return {
                     str(one.get("slug")): one
-                    for one in body.get("types") or []
+                    for one in items or []
                     if isinstance(one, dict) and one.get("slug")
                 }
-                if status == 200 and isinstance(body, dict)
-                else {}
-            )
+
+            self._schema = by_slug(found.get("types"))
+            self._relation_types = by_slug(found.get("relation_types"))
         return self._schema
+
+    def relation_types(self) -> dict[str, dict[str, Any]]:
+        """관계 종류마다 정의(`/api/ontology/schema` 의 relation_types — `managed_by` ·
+        `src_type_slugs`) — 못 읽으면 빈 것."""
+        self.schema()
+        return self._relation_types
+
+    def _catalog(self) -> dict[str, Any]:
+        """코어 카탈로그(`GET /api/core`) — 옛 SP 거나 못 읽으면 빈 것. 한 번만 묻는다."""
+        if self._core is None:
+            status, body = self._get("/api/core")
+            self._core = body if status == 200 and isinstance(body, dict) else {}
+        return self._core
+
+    def edge_kinds(self) -> dict[str, set[str]] | None:
+        """출발 타입마다 **코어 API 로 견줄 수 있는 관계 종류**(카탈로그 `types[].relations`
+        — 양 끝 타입이 다 코어로 열린 것). 기간 전부를 주는 모양(`shape=sp`)이 없는 옛
+        SP(카탈로그에 `shapes` 가 없다 — 0.4.77 까지)거나 카탈로그를 못 읽으면 None — 오늘
+        유효한 선만으로는 기간을 둔 선을 「빠짐」 으로 잘못 센다."""
+        catalog = self._catalog()
+        if "sp" not in (catalog.get("shapes") or []):
+            return None
+        return {
+            str(one.get("slug")): {str(kind) for kind in one.get("relations") or []}
+            for one in catalog.get("types") or []
+            if isinstance(one, dict) and one.get("slug")
+        }
+
+    def edges(self, type_slug: str) -> Iterator[dict[str, Any]]:
+        """그 타입에서 출발하는 선 — 코어 API(`/api/core/{타입}/relations`, `shape=sp`)를
+        커서로 2,000개씩. 줄은 (출발, 관계, 도착) 쌍마다 그 쌍의 **기간 전부**(`periods`)다."""
+        quoted = urllib.parse.quote(type_slug)
+        cursor = ""
+        while True:
+            path = f"/api/core/{quoted}/relations?limit={CORE_PAGE}&shape=sp"
+            if cursor:
+                path += f"&cursor={urllib.parse.quote(cursor)}"
+            status, body = self._get(path)
+            if status != 200 or not isinstance(body, dict):
+                raise ReconcileError(
+                    f"대상의 {type_slug} 관계를 코어 API로 조회하지 못했습니다({status})."
+                )
+            yield from (one for one in body.get("items") or [] if isinstance(one, dict))
+            cursor = str(body.get("next") or "")
+            if not cursor:
+                return
 
     def referenced(self, slugs: Iterable[str]) -> list[str]:
         """견주는 타입의 참조 칸이 가리키는 **다른** 타입 — id 를 식별자로 풀려고 함께 읽는다
@@ -220,12 +274,9 @@ class TargetReader:
 
     def core_types(self) -> set[str]:
         """코어 API 로 열린 타입(`GET /api/core`) — 옛 SP 거나 못 읽으면 빈 것."""
-        status, body = self._get("/api/core")
-        if status != 200 or not isinstance(body, dict):
-            return set()
         return {
             str(one.get("slug"))
-            for one in body.get("types") or []
+            for one in self._catalog().get("types") or []
             if isinstance(one, dict) and one.get("slug")
         }
 
@@ -376,14 +427,12 @@ class ExportReader:
         raw = json.dumps({"groups": groups, "allow_outside_refs": True}).encode("utf-8")
         url = f"{server.rstrip('/')}/api/bundles/export"
         try:
-            status, answer = sp.pipeline._send(
-                server, "POST", url, headers, raw, who="대상 SP"
-            )
+            status, answer = sp.pipeline._send(server, "POST", url, headers, raw, who="대상")
             if status != 202:
-                sp.pipeline._refused("대상 SP", status, answer)
-            job = sp.pipeline._wait_job(server, token, answer, who="대상 SP")
+                sp.pipeline._refused("대상", status, answer)
+            job = sp.pipeline._wait_job(server, token, answer, who="대상")
             envelope = sp.pipeline._get_json(
-                server, token, f"/api/jobs/{job['id']}/download", who="대상 SP"
+                server, token, f"/api/jobs/{job['id']}/download", who="대상"
             )
         except sp.pipeline.Stop as stop:
             self.fallback = (
@@ -493,6 +542,33 @@ class TypeDrift:
 
 
 @dataclass
+class EdgeDrift:
+    """출발 타입 하나의 **관계** — 기준의 선과 대상의 선(코어 API, 기간마다 한 줄)을 견준다.
+    선은 `edge_text` 의 글(「출발 -관계-> 도착 (기간)」)로 센다."""
+
+    rows: int = 0
+    """기준의 선."""
+    missing: list[str] = field(default_factory=list)
+    changed: dict[str, list[str]] = field(default_factory=dict)
+    """{선: 다른 칸(근거 · 관계 속성)}."""
+    extra: list[str] = field(default_factory=list)
+    unchecked: list[str] = field(default_factory=list)
+    """견주지 못한 관계 종류 — 출발 · 도착 타입이 코어로 열리지 않았다."""
+    managed: list[str] = field(default_factory=list)
+    """이 원천이 잠근 관계 종류 — 그 종류의 「대상에만」 만 보정 계획이 끊는다."""
+    cut: int = 0
+    """「대상에만」 중 잠긴 종류의 선 — 보정 계획이 끊는 수. 본보기는 잘리고 선의 글로는 종류를
+    가려 셀 수 없어 따로 남긴다(화면의 셈)."""
+    graves: list[dict[str, Any]] = field(default_factory=list, repr=False, compare=False)
+    """끊을 선(잠긴 종류의 「대상에만」) — 보정 계획이 무덤으로 싣는다. 파일에 남기지 않는다
+    (보정 계획은 늘 다시 견준다)."""
+
+    @property
+    def drift(self) -> int:
+        return len(self.missing) + len(self.changed) + len(self.extra)
+
+
+@dataclass
 class Report:
     at: str
     baseline: str
@@ -507,10 +583,14 @@ class Report:
     """**미룬 대조** — 대상에서 계획을 적용하는 중이라 읽지 않았거나 읽은 것을 버렸다(까닭).
     보고서 파일 · 이력에 남기지 않는다(지난 대조가 그대로 마지막 대조다). 타이머가 다음
     차례에 다시 넣는다."""
+    relations: dict[str, EdgeDrift] = field(default_factory=dict)
+    """출발 타입마다 관계 — 견주지 않았으면 비었다(옛 SP · 코어로 안 연 타입)."""
 
     @property
     def drift(self) -> int:
-        return sum(one.drift for one in self.types.values())
+        return sum(one.drift for one in self.types.values()) + sum(
+            one.drift for one in self.relations.values()
+        )
 
     def summary(self) -> str:
         if self.deferred:
@@ -518,8 +598,10 @@ class Report:
         if self.problems:
             return "대조하지 못했습니다. " + " / ".join(self.problems)
         rows = sum(one.rows for one in self.types.values())
+        edges = sum(one.rows for one in self.relations.values())
+        base = f"객체 {rows}건" + (f" · 관계 {edges}건" if self.relations else "")
         if not self.drift:
-            note = f"대상과 일치합니다(객체 {rows}건)."
+            note = f"대상과 일치합니다({base})."
         else:
             parts = []
             for label, count in (
@@ -527,10 +609,13 @@ class Report:
                 ("사용 중지", sum(len(one.deprecated) for one in self.types.values())),
                 ("값 불일치", sum(len(one.changed) for one in self.types.values())),
                 ("대상에만 존재", sum(len(one.extra) for one in self.types.values())),
+                ("관계 누락", sum(len(one.missing) for one in self.relations.values())),
+                ("관계 값 불일치", sum(len(one.changed) for one in self.relations.values())),
+                ("대상에만 있는 관계", sum(len(one.extra) for one in self.relations.values())),
             ):
                 if count:
                     parts.append(f"{label} {count}")
-            note = f"대상 불일치 {self.drift}건({' · '.join(parts)}) · 기준 객체 {rows}건."
+            note = f"대상 불일치 {self.drift}건({' · '.join(parts)}) · 기준 {base}."
         unverified = sum(one.unverified for one in self.types.values())
         if unverified:
             note += f" 미확인 참조 {unverified}건."
@@ -570,6 +655,23 @@ class Report:
                 }
                 for slug, one in self.types.items()
             },
+            "relations": {
+                slug: {
+                    "rows": one.rows,
+                    "missing": cut(one.missing),
+                    "changed": {key: one.changed[key] for key in cut(sorted(one.changed))},
+                    "extra": cut(one.extra),
+                    "counts": {
+                        "missing": len(one.missing),
+                        "changed": len(one.changed),
+                        "extra": len(one.extra),
+                    },
+                    "cut": one.cut,
+                    "unchecked": list(one.unchecked),
+                    "managed": list(one.managed),
+                }
+                for slug, one in self.relations.items()
+            },
         }
 
     @classmethod
@@ -587,6 +689,19 @@ class Report:
             )
             for slug, one in (body.get("types") or {}).items()
         }
+        # 관계를 견주기 전(2026-12-18)의 보고서에는 이 칸이 없다.
+        relations = {
+            str(slug): EdgeDrift(
+                rows=int(one.get("rows") or 0),
+                missing=list(one.get("missing") or []),
+                changed={str(k): list(v) for k, v in (one.get("changed") or {}).items()},
+                extra=list(one.get("extra") or []),
+                unchecked=list(one.get("unchecked") or []),
+                managed=list(one.get("managed") or []),
+                cut=int(one.get("cut") or 0),
+            )
+            for slug, one in (body.get("relations") or {}).items()
+        }
         return cls(
             at=str(body.get("at") or ""),
             baseline=str(body.get("baseline") or ""),
@@ -595,6 +710,7 @@ class Report:
             problems=list(body.get("problems") or []),
             via=str(body.get("via") or ""),
             notes=list(body.get("notes") or []),
+            relations=relations,
         )
 
 
@@ -846,7 +962,7 @@ def _compare(
     folder: Path,
     reader: Reader | None,
     report: Report,
-) -> None:
+) -> Reader:
     """**기준도 대상도 메모리에 다 들지 않는다** — 둘 다 (타입, 식별자)의 해시로 바구니에 나눠
     두고 바구니마다 견준다(`BUCKET_ROWS` 줄씩). 한 식별자는 늘 한 바구니라 결과가 한꺼번에
     견준 것과 같다. 대상은 타입마다 **흘려** 받는다. 참조가 id 로 오면(목록 API) id → 식별자를
@@ -939,6 +1055,231 @@ def _compare(
         one.extra.sort()
         one.deprecated.sort()
         one.changed = dict(sorted(one.changed.items()))
+    return reader
+
+
+def _day(value: Any) -> str | None:
+    """선 기간의 끝 — 날짜(`YYYY-MM-DD`)로 맞춘다(대상은 날짜로 준다). 비면 None(기한 없음)."""
+    if _empty(value):
+        return None
+    text = str(value).strip()
+    return text[:10] if len(text) >= 10 and text[4] == "-" and text[7] == "-" else text
+
+
+def edge_text(
+    src: Any, relation: Any, dst: Any, valid_from: Any = None, valid_to: Any = None
+) -> str:
+    """보고서 · 화면에 적는 선 — 「출발 -관계-> 도착」, 기간이 있으면 「(시작~끝)」 을 붙인다.
+    선의 정체(세 끝 · 기간, SP ADR 0039)가 같으면 글도 같다 — 대조는 이 글로 견준다."""
+    text = f"{src} -{relation}-> {dst}"
+    start, end = _day(valid_from), _day(valid_to)
+    if start or end:
+        text += f" ({start or ''}~{end or ''})"
+    return text
+
+
+def _edge_values(row: dict[str, Any]) -> dict[str, Any]:
+    """기준의 선에서 견줄 값 — 관계 종류 · 근거 · 관계 속성. 관계 속성은 행의 `properties`
+    안에 있다(틀의 `RELATION_FIELDS` — 선 한 줄의 칸은 넷과 그것뿐이다)."""
+    props = row.get("properties")
+    return {
+        "relation": str(row.get("relation")),
+        "evidence_note": row.get("evidence_note"),
+        "properties": dict(props) if isinstance(props, dict) else {},
+    }
+
+
+def _diff_edge(expected: dict[str, Any], actual: dict[str, Any]) -> list[str]:
+    """다른 칸 — 기준이 보낸 근거(`evidence_note`)와 관계 속성만(빈 칸은 「안 보냄」)."""
+    differs: list[str] = []
+    note = expected.get("evidence_note")
+    if (
+        not _empty(note)
+        and str(note).strip() != str(actual.get("evidence_note") or "").strip()
+    ):
+        differs.append("evidence_note")
+    props = actual.get("properties") or {}
+    plain = _Refs()
+    for column, value in (expected.get("properties") or {}).items():
+        if _empty(value):
+            continue
+        found = props.get(column)
+        if _empty(found) or not plain.same(value, found, {}):
+            differs.append(column)
+    return differs
+
+
+def _edge_reader(reader: Any) -> Any | None:
+    """관계를 읽을 길 — 코어 API 를 묻는 목록 읽기(`TargetReader`). 코어 · 내보내기 읽기는
+    그것을 `lister` 로 든다. 관계를 주지 않는 읽기(시험의 가짜)면 None — 견주지 않는다."""
+    for one in (reader, getattr(reader, "lister", None)):
+        if one is not None and all(
+            callable(getattr(one, name, None))
+            for name in ("edges", "edge_kinds", "relation_types")
+        ):
+            return one
+    return None
+
+
+def _compare_edges(
+    pipeline: Pipeline,
+    work: Workdir,
+    applied_run: str,
+    folder: Path,
+    reader: Reader,
+    report: Report,
+) -> None:
+    """**관계 대조** — 기준의 선(파일마다 흘려)과 대상의 선(코어 API
+    `/api/core/{타입}/relations` · `shape=sp`, 출발 타입마다 흘려)을 (출발 타입, 선)의 해시로
+    바구니에 나눠 견준다(객체와 같은 방식 — 메모리에 다 들지 않는다). 선의 정체는 세 끝과
+    기간이다(`edge_text`).
+
+    - 견주는 관계 종류: 기준에 있는 종류와, 이 원천이 잠근 종류 중 그 타입에서 출발하는 것 —
+      그중 **양 끝 타입이 코어로 열린 것**만(카탈로그의 `relations`). 못 견준 종류는 알린다.
+    - 빠짐 · 다름(근거 · 관계 속성) · 대상에만. 대상에만 있는 선은 **잠긴 관계 종류**에서만
+      보정 계획이 끊는다(기간까지 적어 그 선만 — `period`).
+    - 기간 전부를 주는 모양이 없는 옛 SP(0.4.77 까지)는 견주지 않는다 — 오늘 유효한 선만으로는
+      지난 · 앞으로의 선을 「빠짐」 으로 잘못 센다.
+
+    도착 타입은 정체에 넣지 않는다 — relay 의 선에는 없다. 끝이 인터페이스인 종류에서 같은
+    식별자가 두 타입에 있으면 한 선으로 센다."""
+    run = work.path(applied_run)
+    if report.problems or not _files(run, sp.pipeline.RELATIONS_DIR):
+        return
+    source = _edge_reader(reader)
+    if source is None:
+        return
+    kinds_of = source.edge_kinds()
+    if kinds_of is None:
+        report.notes.append(
+            "대상 SP가 관계의 기간 전체를 제공하지 않아(SP v0.4.78부터 지원) 관계는 대조하지 "
+            "않았습니다"
+        )
+        return
+    manifest = _head(run, applied_run)
+    count = spill.count_for(
+        _files(run, sp.pipeline.RELATIONS_DIR) * int(sp.pipeline.MAX_ROWS), BUCKET_ROWS
+    )
+    base = spill.Spill(folder / "edges-base", count)
+    there = spill.Spill(folder / "edges-target", count)
+    try:
+        rows: dict[str, int] = {}
+        kinds: dict[str, set[str]] = {}
+        problems: list[str] = []
+        for slug, _workspace, batch in diff_batches(run, sp.pipeline.RELATIONS_DIR, problems):
+            for row in batch:
+                if not isinstance(row, dict):
+                    continue
+                text = edge_text(
+                    row.get("src"),
+                    row.get("relation"),
+                    row.get("dst"),
+                    row.get("valid_from"),
+                    row.get("valid_to"),
+                )
+                base.put(_bucket(slug, text, count), [slug, text, _edge_values(row)])
+                rows[slug] = rows.get(slug, 0) + 1
+                kinds.setdefault(slug, set()).add(str(row.get("relation")))
+        base.close()
+        if problems:
+            raise ReconcileError(f"기준 출력을 읽을 수 없습니다({applied_run}): {problems}")
+        defined = source.relation_types()
+        mine = {
+            kind
+            for kind, one in defined.items()
+            if one.get("managed_by") and one.get("managed_by") == pipeline.source
+        }
+        compared: dict[str, set[str]] = {}
+        unchecked: set[str] = set()
+        for slug in _ranked(rows, manifest, sp.pipeline.RELATIONS_DIR):
+            drift = report.relations.setdefault(slug, EdgeDrift(rows=rows[slug]))
+            wanted = kinds[slug] | {
+                kind for kind in mine if slug in (defined[kind].get("src_type_slugs") or [])
+            }
+            opened = kinds_of.get(slug, set())
+            drift.unchecked = sorted(kinds[slug] - opened)
+            drift.managed = sorted(wanted & opened & mine)
+            compared[slug] = wanted & opened
+            unchecked.update(drift.unchecked)
+            if not compared[slug]:
+                continue
+            for item in source.edges(slug):
+                relation = str(item.get("relation"))
+                if item.get("deleted") or relation not in compared[slug]:
+                    continue
+                for period in item.get("periods") or []:
+                    if not isinstance(period, dict):
+                        continue
+                    start, end = period.get("valid_from"), period.get("valid_to")
+                    text = edge_text(item.get("src"), relation, item.get("dst"), start, end)
+                    there.put(
+                        _bucket(slug, text, count),
+                        [
+                            slug,
+                            text,
+                            {
+                                "src": item.get("src"),
+                                "relation": relation,
+                                "dst": item.get("dst"),
+                                "dst_type": item.get("dst_type") or "",
+                                "valid_from": _day(start),
+                                "valid_to": _day(end),
+                                "evidence_note": period.get("evidence_note") or "",
+                                "properties": period.get("properties") or {},
+                            },
+                        ],
+                    )
+        there.close()
+        if unchecked:
+            report.notes.append(
+                f"관계 종류({', '.join(sorted(unchecked))})는 출발 또는 도착 타입이 코어로 "
+                "공개되지 않아 대조하지 못했습니다"
+            )
+        for bucket in range(count):
+            expected = {(slug, text): values for slug, text, values in base.read(bucket)}
+            seen: set[tuple[str, str]] = set()
+            for slug, text, item in there.read(bucket):
+                if (slug, text) in seen:
+                    continue
+                seen.add((slug, text))
+                drift = report.relations[slug]
+                values = expected.get((slug, text))
+                if values is None:
+                    drift.extra.append(text)
+                    if item["relation"] in drift.managed:
+                        drift.graves.append(
+                            {
+                                "type_slug": slug,
+                                "src": item["src"],
+                                "relation": item["relation"],
+                                "dst": item["dst"],
+                                "dst_type": item["dst_type"],
+                                "valid_from": item["valid_from"],
+                                "valid_to": item["valid_to"],
+                                "period": True,
+                            }
+                        )
+                    continue
+                differs = _diff_edge(values, item)
+                if differs:
+                    drift.changed[text] = differs
+            for slug, text in expected.keys() - seen:
+                if expected[(slug, text)]["relation"] in compared.get(slug, set()):
+                    report.relations[slug].missing.append(text)
+            del expected, seen
+    finally:
+        base.drop()
+        there.drop()
+    for one in report.relations.values():
+        one.missing.sort()
+        one.extra.sort()
+        one.graves.sort(key=lambda grave: edge_text(**_edge_ends(grave)))
+        one.cut = len(one.graves)
+        one.changed = dict(sorted(one.changed.items()))
+
+
+def _edge_ends(row: dict[str, Any]) -> dict[str, Any]:
+    return {key: row.get(key) for key in ("src", "relation", "dst", "valid_from", "valid_to")}
 
 
 def _applying(state: State, submit: Submitter) -> str:
@@ -984,7 +1325,15 @@ def compare(
     waited = state.pending.job_id if state.pending is not None else ""
     folder = work.path(f"work/{stamp()}.reconcile.spill")
     try:
-        _compare(pipeline, work, state.applied_run, folder, reader, report)
+        used = _compare(pipeline, work, state.applied_run, folder, reader, report)
+        noted = len(report.notes)
+        try:
+            _compare_edges(pipeline, work, state.applied_run, folder, used, report)
+        except ReconcileError as failure:
+            # 관계는 객체에 덧붙는 대조다 — 관계를 못 읽었다고 객체의 결과까지 버리지 않는다.
+            report.relations = {}
+            del report.notes[noted:]
+            report.notes.append(f"관계는 대조하지 못했습니다({failure})")
     finally:
         shutil.rmtree(folder, ignore_errors=True)
     if waited and submit.applied(waited):
@@ -1025,6 +1374,8 @@ def resync(
     - 빠짐 · 다름은 기준의 줄 그대로, 안 씀은 `status: active` 를 더해 되살린다.
     - 대상에만 있는 것은 잠긴 타입에서만 무덤(사용 중지)으로.
     - 다시 보내는 객체에 닿는 기준의 선을 함께 — 대상에 이미 있으면 「그대로」 다.
+    - 관계: 빠짐 · 다름은 기준의 선 그대로, 대상에만 있는 선은 잠긴 관계 종류에서만 그 기간의
+      선을 끊는다(관계 무덤 · `period`).
 
     적용을 기다리는 계획이 있으면 올리지 않는다 — 그것을 덮으면 사람이 보던 계획이 사라진다."""
     submit = submit or Submitter(pipeline.target)
@@ -1093,23 +1444,39 @@ def resync(
             "unchanged": 0,
             "gone": len(gone),
         }
-    if not send and not graves:
+    # 관계 — 빠짐 · 다름은 기준의 선을 다시, 잠긴 관계 종류의 「대상에만」 은 끊는다.
+    edge_picks = {
+        slug: set(drift.missing) | set(drift.changed)
+        for slug, drift in report.relations.items()
+    }
+    edge_graves = [grave for drift in report.relations.values() for grave in drift.graves]
+    if not send and not graves and not any(edge_picks.values()) and not edge_graves:
         return Outcome(
             "nothing",
-            report.summary() + " 보정 계획에 포함할 항목이 없습니다. 대상에만 존재하는 객체는 "
-            "잠기지 않은 타입이므로 사람이 판단합니다.",
+            report.summary() + " 보정 계획에 포함할 항목이 없습니다. 대상에만 존재하는 객체 · "
+            "관계는 잠기지 않은 타입 · 관계 종류이므로 사람이 판단합니다.",
         )
     every = set().union(*resent.values()) if resent else set()
     touching: dict[str, list[dict[str, Any]]] = {}
+    created: dict[str, int] = {}
     for slug, _workspace, batch in diff_batches(run, sp.pipeline.RELATIONS_DIR, problems):
         mine = resent.get(slug, set())
+        picked = edge_picks.get(slug, set())
+        missing = set(report.relations[slug].missing) if slug in report.relations else set()
         rows = touching.setdefault(slug, [])
-        rows.extend(
-            row
-            for row in batch
-            if isinstance(row, dict)
-            and (str(row.get("src")) in mine or str(row.get("dst")) in every)
-        )
+        for row in batch:
+            if not isinstance(row, dict):
+                continue
+            text = edge_text(
+                row.get("src"),
+                row.get("relation"),
+                row.get("dst"),
+                row.get("valid_from"),
+                row.get("valid_to"),
+            )
+            if text in picked or str(row.get("src")) in mine or str(row.get("dst")) in every:
+                rows.append(row)
+                created[slug] = created.get(slug, 0) + (text in missing)
     if problems:
         raise ReconcileError(f"기준 출력을 읽을 수 없습니다({report.baseline}): {problems}")
     edges = {
@@ -1117,12 +1484,16 @@ def resync(
         for slug in _ranked(touching, manifest_before, sp.pipeline.RELATIONS_DIR)
         if touching[slug]
     }
-    for slug, rows in edges.items():
+    cut_of: dict[str, int] = {}
+    for grave in edge_graves:
+        cut_of[grave["type_slug"]] = cut_of.get(grave["type_slug"], 0) + 1
+    for slug in dict.fromkeys([*edges, *cut_of]):
+        rows = edges.get(slug, [])
         counts["relations"][slug] = {
-            "created": 0,
-            "changed": len(rows),
+            "created": created.get(slug, 0),
+            "changed": len(rows) - created.get(slug, 0),
             "unchanged": 0,
-            "gone": 0,
+            "gone": cut_of.get(slug, 0),
         }
 
     when = stamp()
@@ -1142,9 +1513,11 @@ def resync(
     (folder / sp.pipeline.MANIFEST).write_text(
         json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8"
     )
-    if graves:
+    if graves or edge_graves:
         (folder / sp.pipeline.TOMBSTONES).write_text(
-            json.dumps({"objects": graves, "relations": []}, ensure_ascii=False, indent=2),
+            json.dumps(
+                {"objects": graves, "relations": edge_graves}, ensure_ascii=False, indent=2
+            ),
             encoding="utf-8",
         )
     if (run / sp.pipeline.ONTOLOGY).exists():

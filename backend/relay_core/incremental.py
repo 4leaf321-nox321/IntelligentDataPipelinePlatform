@@ -1107,7 +1107,8 @@ def _members(db: sqlite3.Connection, parts: list[_Phase]) -> None:
 
 
 def _objects_of(prev: Path, folder: str, name: str) -> list[Path]:
-    """지난 출력의 그 타입(관계) 파일들 — 나눠 쓴 것은 번호 차례."""
+    """지난 출력의 그 타입(관계) 파일들 — 나눠 쓴 것은 번호 차례. 나눔 번호는 세 자리
+    이상이다(`-001`) — 같은 관계 종류의 다음 절(`<이름>-2`, `table.edge_files`)과 가른다."""
     base = prev / folder
     single = base / f"{name}.json"
     if single.exists():
@@ -1115,7 +1116,7 @@ def _objects_of(prev: Path, folder: str, name: str) -> list[Path]:
     found = [
         (int(match.group(1)), path)
         for path in base.glob(f"{name}-*.json")
-        if (match := re.fullmatch(rf"{re.escape(name)}-(\d+)\.json", path.name))
+        if (match := re.fullmatch(rf"{re.escape(name)}-(\d{{3,}})\.json", path.name))
     ]
     return [path for _number, path in sorted(found)]
 
@@ -1349,12 +1350,13 @@ def _splice(
     prev_order = work.path(str(plan.meta["order"]))
     edges_from = sum(1 for phase in phases if not phase.edge)
     touched = Touched.begin(work, plan.meta, baseline, run, parts, phases, spec)
+    edge_names = iter(table.edge_files([phase.one for phase in phases if phase.edge]))
     for index, phase in enumerate(phases):
         part = parts[index]
         new_result, old_result = new_results[index], old_results[index]
         head: dict[str, Any] = {"type_slug": str(phase.one["type_slug"])}
         if phase.edge:
-            folder_name, name = sp.pipeline.RELATIONS_DIR, str(phase.one["relation"])
+            folder_name, name = sp.pipeline.RELATIONS_DIR, next(edge_names)
             old_count, new_count = len(old_result.rows), len(new_result.rows)
             prev_total = int(base_totals["edges"][index - edges_from]["rows"])
         else:

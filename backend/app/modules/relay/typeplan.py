@@ -6,7 +6,9 @@
 - 묶음(`/api/bundles/import`)에 정의(`ontology`)와 **원천 이름(`source`)** 을 싣는다 — 그래야
   그 타입이 그 원천의 것으로 잠긴다(SP 화면에서 사람이 못 고친다 — 정본은 원천). `apply:
   false` — 미리 보기만. 데이터 계획과 같은 길이다.
-- 대상 토큰에 `ontology:write` 범위가 있어야 한다(SP 가 거절하면 그 말을 그대로 돌려준다).
+- 대상 토큰에 `ontology:write` 범위가 있어야 하고, 그 토큰의 계정이 대상 SP 의
+  **시스템 관리자**여야 한다(SP 가 거절하면 그 말을 그대로 돌려준다 — 범위는 올리기 ·
+  적용에서 403, 계정은 계획의 오류 `ADMIN_ONLY`. SP 0.4.121 로 확인, 2026-12-18).
 - 사용 중인 정의가 아니어도 된다(초안) — 그때 대상은 울타리(`guard.check_target`)를 먼저
   지난다.
 - 사이드바 묶음 — 타입의 `nav_group_slug` 가 대상에 있는 묶음이거나 `groups` 로 함께 만드는
@@ -39,6 +41,33 @@ from relay_core.typedraft import check_group, check_relation_type
 
 #: 한 번에 올리는 타입의 상한 — 정의 초안은 원천 하나의 몫이다.
 TYPES_MAX = 50
+#: 대상 SP 가 원천 이름이 붙은 묶음을 시스템 관리자가 아닌 계정의 토큰에서 받으면 계획의
+#: 오류로 적는 말(SP `bundles/services.py` — 「받은 묶음(source=…)은 시스템 관리자만
+#: 넣습니다」 · 「정의(ontology)가 든 묶음은 시스템 관리자만 넣습니다」, SP 0.4.121 로 확인
+#: 2026-12-18). 정의가 틀린 것이 아니다 — 토큰의 계정이 문제다.
+ADMIN_ONLY = "시스템 관리자만"
+
+
+def _scope_hint(text: str) -> str:
+    """대상이 범위로 거절한 말에 붙이는 안내 — 올리기(`APP-BUNDLES-0001`) · 적용
+    (`APP-JOBS-0018`) 모두 「이 토큰에는 ontology:write 범위가 없습니다」 다."""
+    if "ontology:write" not in text:
+        return ""
+    return (
+        " 대상 토큰에 ontology:write 범위가 없으면 SP 관리자에게 범위 추가를 요청하거나, "
+        "ontology(SP 타입 정의 초안)를 SP 관리자에게 전달하세요."
+    )
+
+
+def _admin_hint(link: str) -> str:
+    return (
+        "대상 토큰의 계정이 대상 SP의 시스템 관리자가 아니어서 계획을 적용할 수 없습니다"
+        "(정의의 문제가 아닙니다). 원천 이름이 붙은 묶음(타입 계획 · 데이터 계획)은 시스템 "
+        "관리자 계정의 토큰만 넣을 수 있습니다. 사람에게 대상 SP 관리자의 토큰을 받아 "
+        f"[중계 › 인증 정보] 화면에서 바꾸도록 요청하세요. 링크: {link}"
+    )
+
+
 #: 정의 본문의 상한(바이트).
 BODY_MAX = 512 * 1024
 
@@ -156,14 +185,10 @@ def submit(
         result = sp.pipeline._post_bundle(found.target_server, token, sent)
     except sp.pipeline.Stop as stop:
         text = str(stop).replace(token, "***").rstrip(". ")
-        hint = (
-            " 대상 토큰에 ontology:write 범위가 없으면 SP 관리자에게 범위 추가를 요청하거나, "
-            "ontology(SP 타입 정의 초안)를 SP 관리자에게 전달하세요."
-            if "ontology:write" in text
-            else ""
-        )
         raise AppError(
-            code("RELAY", 40), f"대상이 타입 계획을 거부했습니다: {text}.{hint}", status=502
+            code("RELAY", 40),
+            f"대상이 타입 계획을 거부했습니다: {text}.{_scope_hint(text)}",
+            status=502,
         ) from None
     job_id = str(result.get("job_id") or "")
     errors = errors_of(result)
@@ -201,7 +226,9 @@ def submit(
         },
         "plan": result.get("ontology"),
         "errors": errors,
-        "next": [
+        "next": [_admin_hint(link)]
+        if any(ADMIN_ONLY in one for one in errors)
+        else [
             "계획에 오류가 있어 적용할 수 없습니다. 정의를 수정해 다시 호출하세요. "
             f"링크: {link}"
         ]
@@ -275,9 +302,11 @@ def apply(
     try:
         result = Submitter(target).apply(job_id)
     except SubmitError as refused:
-        text = str(refused).replace(token, "***")
+        text = str(refused).replace(token, "***").rstrip(". ")
         raise AppError(
-            code("RELAY", 40), f"대상이 타입 계획 적용을 거부했습니다: {text}", status=502
+            code("RELAY", 40),
+            f"대상이 타입 계획 적용을 거부했습니다: {text}.{_scope_hint(text)}",
+            status=502,
         ) from None
     audit.record(
         db,

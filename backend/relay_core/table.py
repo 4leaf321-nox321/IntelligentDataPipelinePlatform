@@ -503,6 +503,31 @@ def _write_rows(
         flush()
 
 
+def edge_files(ones: list[dict[str, Any]]) -> list[str]:
+    """관계 절마다 파일 이름(나눔 번호 · `.json` 앞) — **이름이 겹치지 않게.**
+
+    파일은 `relations/<관계 종류>.json`(크면 `-001` …)이다. 같은 종류를 출발 타입만 달리(또는
+    도착 열만 달리) 두 절에 적으면 두 절이 같은 파일에 써서 **나중 것이 앞의 것을 말없이
+    덮었다** — 선이 통째로 사라졌다(SP 틀 v0.4.110 이 고친 것). 종류가 둘 이상이면 출발
+    타입을 붙이고(`tested_at--plm_task`, 틀의 이름), 출발 타입까지 같은 절이 또 있으면 `-2` …
+    를 붙인다(slug 에는 `-` 가 없어 나눔 번호 `-001` 과도 안 겹친다). 하나뿐이면 예전 이름
+    그대로라 지난 출력과 이어진다. 출력 비교는 파일 이름이 아니라 출발 타입으로 묶으므로
+    이름이 바뀐 첫 실행은 잃었던 선만 새로 보낸다.
+
+    틀은 앞 절이 여러 파일로 나뉘면 `-2` 를 안 붙이기도 하는데(나눈 이름과만 견준다), 여기는
+    늘 붙인다 — 이름이 행 수에 따라 바뀌면 안 된다. 증분은 같은 관계를 두 번 적은 레시피를
+    받지 않지만(전체로 간다, `incremental._refused_recipe`) 같은 이름을 쓴다."""
+    shared = Counter(str(one["relation"]) for one in ones)
+    seen: Counter[str] = Counter()
+    names: list[str] = []
+    for one in ones:
+        relation = str(one["relation"])
+        base = relation if shared[relation] == 1 else f"{relation}--{one['type_slug']}"
+        seen[base] += 1
+        names.append(base if seen[base] == 1 else f"{base}-{seen[base]}")
+    return names
+
+
 def convert(
     mapping_path: Path,
     source_path: Path,
@@ -659,6 +684,7 @@ def _write_run(
     pipeline = sp.pipeline
     write_head(mapping, mapping_path, spec, table, run, ontology, phases)
 
+    edge_names = iter(edge_files([phase.one for phase in phases if phase.edge]))
     for index, (phase, one) in enumerate(zip(phases, gathered, strict=True)):
         result = one.result
         rows: Iterator[Any]
@@ -679,7 +705,7 @@ def _write_run(
             rows = spill.merged(one.spill, key=lambda item: item["_source"]["row"])
         if phase.edge:
             total = len(result.rows)
-            folder, name = run / pipeline.RELATIONS_DIR, result.relation
+            folder, name = run / pipeline.RELATIONS_DIR, next(edge_names)
             head: dict[str, Any] = {"type_slug": result.type_slug}
         else:
             total = len(result.objects)

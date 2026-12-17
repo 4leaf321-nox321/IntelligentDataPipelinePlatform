@@ -10,7 +10,7 @@
  * `report-sync` 에 화면에서 붙인 표시 이름이다.
  */
 
-import type { MapEdge, MapNode, ReconcileReport, RelayMap } from '@/modules/relay/api'
+import type { MapEdge, MapNode, ReconcileRelation, ReconcileReport, RelayMap } from '@/modules/relay/api'
 
 const node = (over: Partial<MapNode> & Pick<MapNode, 'id' | 'kind' | 'label'>): MapNode => ({
   sub: '',
@@ -190,6 +190,26 @@ export function sampleReconcile(over: Partial<ReconcileReport> = {}): ReconcileR
       },
     },
     ...over,
+  }
+}
+
+/**
+ * 관계 대조 — `plm_task` 에서 출발하는 선(`sampleReconcile({ relations })` 로 붙인다). 대상에만 있는
+ * 3건 중 2건은 이 원천이 관리하는 종류라 보정 계획이 끊고(`cut`), 1건은 사람이 판단한다.
+ * `plm_owned_by` 는 도착 타입이 코어로 공개되지 않아 비교하지 못했다.
+ */
+export function sampleRelations(): Record<string, ReconcileRelation> {
+  return {
+    plm_task: {
+      rows: 12,
+      missing: ['T001 -plm_belongs_to-> P001'],
+      changed: { 'T002 -plm_belongs_to-> P001 (2026-03-01~)': ['evidence_note'] },
+      extra: ['T003 -plm_belongs_to-> P009', 'T004 -plm_belongs_to-> P009', 'T005 -linked_to-> X001'],
+      counts: { missing: 1, changed: 1, extra: 3 },
+      cut: 2,
+      unchecked: ['plm_owned_by'],
+      managed: ['plm_belongs_to'],
+    },
   }
 }
 

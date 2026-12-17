@@ -69,6 +69,27 @@ def test_타입_계획은_원천_이름과_함께_미리_보기로_올린다(
         "job-type-1"
     ]
 
+    # 대상 토큰의 계정이 시스템 관리자가 아니면 SP 는 계획을 오류로 남긴다(SP 0.4.121 의 말
+    # 그대로) — 정의를 고치라고 하지 않고 토큰의 계정을 말한다.
+    def member(server: str, token: str, body: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "ok": False,
+            "errors": [
+                "받은 묶음(source=plm)은 시스템 관리자만 넣습니다 — 허브의 것을 고칠 수 있는 "
+                "길이라서다."
+            ],
+            "job_id": "job-member",
+        }
+
+    monkeypatch.setattr(sp.pipeline, "_post_bundle", member)
+    got = client.post(
+        f"/api/relay/pipelines/{slug}/type-plan",
+        json={"ontology": ONTOLOGY},
+        headers=admin.headers,
+    )
+    (line,) = got.json()["next"]
+    assert "시스템 관리자가 아니어서" in line and "정의를 수정해" not in line
+
     def refuse(server: str, token: str, body: dict[str, Any]) -> dict[str, Any]:
         raise sp.pipeline.Stop(
             "플랫폼이 거절했습니다(403): 이 토큰에는 ontology:write 범위가 없습니다 t0k-target"

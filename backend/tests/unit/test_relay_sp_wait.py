@@ -50,9 +50,9 @@ def test_실행_중인_채_진행이_멎으면_기다리기를_그만둔다(
     monkeypatch.setattr(sp, "STALL_SECONDS", 120.0)
     asked = _answers(monkeypatch, _running("적용", 1), _running("적용", 2))
     with pytest.raises(sp.pipeline.Stop) as stopped:
-        sp.wait_job("http://sp.test", "t", {"id": "j1"}, who="대상 SP")
+        sp.wait_job("http://sp.test", "t", {"id": "j1"}, who="대상")
     message = str(stopped.value)
-    assert "대상 SP의 작업(j1)이 2분 동안 '적용' 단계에서 진행이 없어" in message
+    assert "대상의 작업(j1)이 2분 동안 '적용' 단계에서 진행이 없어" in message
     # 진행이 2 에서 멎은 뒤 120초(1.5초 간격 80번)를 더 보고 그만둔다.
     assert len(asked) == 2 + int(120 / sp.pipeline.POLL_SECONDS)
 

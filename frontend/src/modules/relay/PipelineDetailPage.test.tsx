@@ -25,7 +25,7 @@ import type {
   TrendOut,
   ValueTrace,
 } from '@/modules/relay/api'
-import { fullReconcile, sampleReconcile } from '@/modules/relay/fixtures'
+import { fullReconcile, sampleReconcile, sampleRelations } from '@/modules/relay/fixtures'
 import { ApiError } from '@/shared/api/client'
 import { statusLabel } from '@/shared/components/StatusBadge'
 
@@ -881,7 +881,7 @@ describe('파이프라인 상세 · 대조', () => {
     const box = within(section())
     expect(box.getByText('대조 이력 없음')).toBeInTheDocument()
     expect(box.getByText('수동')).toHaveClass('text-muted-foreground')
-    expect(box.getByText(/\[대조\]를 클릭하면 대상 SP의 객체를 조회해 기준 출력과 비교합니다/)).toBeInTheDocument()
+    expect(box.getByText(/\[대조\]를 클릭하면 대상 SP의 객체 · 관계를 조회해 기준 출력과 비교합니다/)).toBeInTheDocument()
     // 어긋남이 없으므로 보정 계획 단추는 서지 않는다.
     expect(box.getByRole('button', { name: '대조' })).toBeEnabled()
     expect(box.queryByRole('button', { name: /보정 계획 생성/ })).not.toBeInTheDocument()
@@ -1022,6 +1022,61 @@ describe('파이프라인 상세 · 대조', () => {
     const box = within(section())
     expect(box.getByRole('button', { name: /보정 계획 생성/ })).toBeDisabled()
     expect(box.getByText(/보정 계획에 포함할 항목이 없습니다\. 사람이 판단합니다/)).toBeInTheDocument()
+  })
+
+  it('관계 — 출발 타입마다 건수 · 본보기, 관리하지 않는 종류의 「대상에만」 은 사람이 판단', async () => {
+    relayApi.pipeline.mockResolvedValue(
+      detail({ reconcile: sampleReconcile({ relations: sampleRelations() }), state: NO_PENDING }),
+    )
+    await mount()
+    const box = within(section())
+    // 건수 — 기준 관계 · 누락 · 값 불일치 · 대상에만 존재 · 비교하지 못한 관계 종류.
+    const row = screen.getByTestId('reconcile-relation-plm_task')
+    const cells = Array.from(row.querySelectorAll('td')).map((one) => one.textContent)
+    expect(cells.slice(1, 6)).toEqual(['12', '1', '1', '3(사람이 판단)', 'plm_owned_by'])
+
+    // 본보기 — 선은 「출발 -관계-> 도착 (기간)」, 값 불일치는 다른 칸까지.
+    expect(screen.queryByText('T001 -plm_belongs_to-> P001')).not.toBeInTheDocument()
+    await userEvent.click(box.getByRole('button', { name: 'plm_task 관계 표시' }))
+    expect(screen.getByText('T001 -plm_belongs_to-> P001')).toBeInTheDocument()
+    expect(screen.getByText('T002 -plm_belongs_to-> P001 (2026-03-01~): evidence_note')).toBeInTheDocument()
+    expect(screen.getByText(/이 중 1건은 이 원천이 관리하지 않는 관계 종류의 관계이므로/)).toBeInTheDocument()
+
+    // 확인 창 — 관계도 갈래마다 무엇을 하는지 말한다.
+    await userEvent.click(box.getByRole('button', { name: /보정 계획 생성/ }))
+    const dialog = within(await screen.findByRole('dialog'))
+    expect(dialog.getByText('관계 누락 1건: 기준 출력대로 다시 연결')).toBeInTheDocument()
+    expect(dialog.getByText('관계 값 불일치 1건: 기준 출력 값으로 수정')).toBeInTheDocument()
+    expect(
+      dialog.getByText('대상에만 있는 관계 2건: 그 기간의 관계를 끊음(이 원천이 관리하는 관계 종류)'),
+    ).toBeInTheDocument()
+    expect(
+      dialog.getByText('대상에만 있는 관계 1건: 포함하지 않음(이 원천이 관리하지 않는 관계 종류, 사람이 판단)'),
+    ).toBeInTheDocument()
+  })
+
+  it('관계 — 관계만 어긋나도 보정 계획을 올리고, 잘린 관계 본보기도 전체 보고서를 권한다', async () => {
+    const relations = sampleRelations()
+    relations.plm_task.counts = { missing: 25, changed: 1, extra: 3 }
+    const report = sampleReconcile({ drift: 30, relations })
+    delete (report.types as Record<string, unknown>).plm_task // 남은 객체 불일치는 사람이 판단할 것뿐
+    relayApi.pipeline.mockResolvedValue(detail({ reconcile: report, state: NO_PENDING }))
+    await mount()
+    const box = within(section())
+    expect(box.getByRole('button', { name: /보정 계획 생성/ })).toBeEnabled()
+    expect(box.getByRole('button', { name: '전체 보고서 조회' })).toBeInTheDocument()
+  })
+
+  it('관계 — 관계도 사람이 판단할 「대상에만」 뿐이면 실을 것이 없다', async () => {
+    const judged = sampleRelations()
+    judged.plm_task = { ...judged.plm_task, missing: [], changed: {}, counts: { missing: 0, changed: 0, extra: 3 }, cut: 0 }
+    const nothing = sampleReconcile({ drift: 4, relations: judged })
+    delete (nothing.types as Record<string, unknown>).plm_task
+    relayApi.pipeline.mockResolvedValue(detail({ reconcile: nothing, state: NO_PENDING }))
+    await mount()
+    const box = within(section())
+    expect(box.getByRole('button', { name: /보정 계획 생성/ })).toBeDisabled()
+    expect(box.getByText(/관리하지 않는 타입 · 관계 종류의 '대상에만 존재' 항목뿐이라/)).toBeInTheDocument()
   })
 
   it('보정 계획 — 대조하지 못한 것이 있으면 막고, 그 까닭을 늘어놓는다', async () => {

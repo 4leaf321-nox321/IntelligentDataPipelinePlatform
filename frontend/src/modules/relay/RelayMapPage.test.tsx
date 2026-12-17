@@ -92,7 +92,7 @@ describe('연결 지도', () => {
     expect(flow.getAllByTestId('relay-drift')).toHaveLength(1)
     const models = flow.getByText('plm-models').closest<HTMLElement>('[data-testid="relay-node-pipeline"]')!
     expect(models.getAttribute('title')).not.toMatch(/대조/)
-    expect(screen.getByText(/N건 = 마지막 대조에서 대상 SP와 기준 출력이 다른 객체 수/)).toBeInTheDocument()
+    expect(screen.getByText(/N건 = 마지막 대조에서 대상 SP와 기준 출력이 다른 객체 · 관계 수/)).toBeInTheDocument()
   })
 
   it('원천으로 거르면 다른 원천의 길이 사라진다', async () => {

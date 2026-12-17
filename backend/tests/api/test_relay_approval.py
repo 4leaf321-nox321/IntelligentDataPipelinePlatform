@@ -305,3 +305,20 @@ def test_타입_계획_적용은_이_파이프라인이_올린_계획만(
     assert done.status_code == 200, done.text
     assert applied == ["job-type-1"] and done.json()["types"] == ["plm_demo_lot"]
     assert _approvals(db, "type_plan")[-1]["job_id"] == "job-type-1"
+
+    # 대상 토큰에 ontology:write 가 없으면 대상이 적용을 거절한다(SP 0.4.121 의 말 그대로) — 그
+    # 말에 할 일을 붙여 전한다.
+    def refused(self: Any, job_id: str) -> dict[str, Any]:
+        raise submit.SubmitError(
+            "대상이 거절했습니다 (403): [APP-JOBS-0018] 이 토큰에는 ontology:write 범위가 "
+            "없습니다 — 이 작업을 적용하려면 필요합니다. x"
+        )
+
+    monkeypatch.setattr(submit.Submitter, "apply", refused)
+    denied = client.post(
+        path,
+        json={"job_id": "job-type-1", "approval": "타입 계획 적용하세요"},
+        headers=approver,
+    )
+    assert denied.status_code == 502 and "APP-JOBS-0018" in denied.text
+    assert "SP 관리자에게 범위 추가를 요청" in denied.text

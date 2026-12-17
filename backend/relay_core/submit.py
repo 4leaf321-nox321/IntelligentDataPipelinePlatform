@@ -236,10 +236,10 @@ class Submitter:
         url = f"{self.target.server}/api/jobs/{job_id}/apply"
         try:
             status, answer = sp.pipeline._send(
-                self.target.server, "POST", url, headers, None, who="대상 SP"
+                self.target.server, "POST", url, headers, None, who="대상"
             )
             if status != 202:
-                sp.pipeline._refused("대상 SP", status, answer)
+                sp.pipeline._refused("대상", status, answer)
             job = sp.pipeline._wait_job(self.target.server, self.target.token, answer)
         except sp.pipeline.Stop as stop:
             raise SubmitError(str(stop)) from None
