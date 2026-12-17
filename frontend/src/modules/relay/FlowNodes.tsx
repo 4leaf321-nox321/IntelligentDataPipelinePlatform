@@ -7,21 +7,26 @@
  *
  * 마지막 대조에서 대상과 어긋났으면 이름 곁에 「어긋남 N건」 을 단다(`DriftBadge`) — 테두리는 실행의
  * 상태 그대로다(대조는 흐름을 멈추지 않는다). 대조 시각은 풍선 도움말이 말한다.
+ *
+ * 타입은 이름 한 줄과 마지막 실행에서 보낸 건수만 싣는 작은 칸이다(대상 이름은 선이 말한다). 타입이 많은
+ * 대상은 「타입 N개」 하나로 접혀 있고 누르면 펼친다(`fold.ts` — 화면의 말은 「타입 표시 · 타입 숨김」).
  */
 
 import { Handle, Position } from '@xyflow/react'
 import type { Node, NodeProps } from '@xyflow/react'
-import { ExternalLink } from 'lucide-react'
+import { ChevronDown, ChevronRight, ExternalLink } from 'lucide-react'
 import { Link } from 'react-router-dom'
 
 import { pipelineDetailOf } from '@/modules/relay/api'
 import type { MapNode } from '@/modules/relay/api'
 import { DriftBadge, driftTitle } from '@/modules/relay/DriftBadge'
+import { foldOf } from '@/modules/relay/fold'
 import { StatusBadge, statusTone } from '@/shared/components/StatusBadge'
 import type { StatusKind, Tone } from '@/shared/components/StatusBadge'
 import { cn } from '@/shared/lib/utils'
 
-export type RelayFlowNode = Node<{ node: MapNode }, 'relay'>
+/** `sent` — 타입 마디로 오는 선의 건수(마지막 실행에서 보낸 것, 보이는 파이프라인 몫). */
+export type RelayFlowNode = Node<{ node: MapNode; sent?: number }, 'relay'>
 export type ColumnFlowNode = Node<{ title: string }, 'column'>
 
 /** 마디의 상태를 어느 표로 읽나 — 상태가 있는 것은 파이프라인과 대상뿐이다. */
@@ -46,8 +51,43 @@ const BORDER: Record<Tone, string> = {
 /** 선은 늘 보이는 점 하나 없이 — 끌어 잇는 그림이 아니다. 자리만 있으면 된다. */
 const HIDDEN_HANDLE = { opacity: 0, border: 0, width: 1, height: 1, minWidth: 0, minHeight: 0 }
 
+/** 타입 마디 — 이름 한 줄과 건수. 「타입 N개」 접기 마디면 펼치기 · 접기도. */
+function TypeChip({ node, sent }: { node: MapNode; sent?: number }) {
+  const fold = foldOf(node)
+  const count = (sent ?? 0).toLocaleString()
+  return (
+    <div
+      data-testid={fold ? 'relay-node-fold' : 'relay-node-type'}
+      className={cn(
+        'bg-card text-card-foreground border-border pointer-events-auto flex h-full w-full items-center gap-1.5 rounded-md border px-2.5 shadow-xs',
+        fold && 'bg-muted/40 hover:bg-muted cursor-pointer border-dashed',
+      )}
+      title={
+        fold
+          ? `${node.label}: 클릭하면 각 타입을 ${fold.fold === 'collapsed' ? '표시합니다' : '숨깁니다'}. 마지막 실행에서 ${count}건 전송`
+          : `${node.label}\n마지막 실행에서 ${count}건 전송`
+      }
+    >
+      <Handle type="target" position={Position.Left} isConnectable={false} style={HIDDEN_HANDLE} />
+      {fold &&
+        (fold.fold === 'collapsed' ? (
+          <ChevronRight className="text-muted-foreground size-4 shrink-0" aria-hidden />
+        ) : (
+          <ChevronDown className="text-muted-foreground size-4 shrink-0" aria-hidden />
+        ))}
+      <div className="min-w-0 flex-1">
+        <p className={cn('truncate text-xs', fold ? 'font-medium' : 'font-mono')}>{node.label}</p>
+        {fold && <p className="text-muted-foreground truncate text-xs">{node.sub}</p>}
+      </div>
+      <span className="text-muted-foreground shrink-0 text-xs tabular-nums">{count}</span>
+      <Handle type="source" position={Position.Right} isConnectable={false} style={HIDDEN_HANDLE} />
+    </div>
+  )
+}
+
 export function RelayNodeCard({ data }: NodeProps<RelayFlowNode>) {
   const node = data.node
+  if (node.kind === 'type') return <TypeChip node={node} sent={data.sent} />
   const statusKind = statusKindOf(node.kind)
   const pending = node.kind === 'pipeline' ? pipelineDetailOf(node) : null
   const planLink = node.status === 'pending' ? pending?.pending_link : ''

@@ -11,12 +11,14 @@ import { RadioTower, RefreshCw } from 'lucide-react'
 import { useSearchParams } from 'react-router-dom'
 
 import { relayApi } from '@/modules/relay/api'
+import { TYPES_FOLD_AT, foldOf, foldTypes } from '@/modules/relay/fold'
 import {
   ATTENTION_FILTER,
   buildGraph,
   isFiltered,
   nodesOfKind,
   statusOptions,
+  typeOptions,
   visibleIds,
 } from '@/modules/relay/graph'
 import type { MapFilter } from '@/modules/relay/graph'
@@ -65,7 +67,8 @@ function Legend() {
       <li className="flex items-center gap-1">
         {line('text-muted-foreground/40', true)}후속 수신처(이 플랫폼이 전송하지 않음)
       </li>
-      <li>연결선 굵기 = 마지막 실행에서 해당 경로로 전송한 건수</li>
+      <li>연결선 굵기 = 마지막 실행에서 해당 경로로 전송한 건수(타입 옆 숫자도 같음)</li>
+      <li>타입이 {TYPES_FOLD_AT}개를 넘는 대상은 '타입 N개' 하나로 표시(클릭하면 각 타입 표시 · 숨김)</li>
       <li className="flex items-center gap-1">
         <StatusBadge kind="relay_reconcile" value="drift" />
         N건 = 마지막 대조에서 대상 SP와 기준 출력이 다른 객체 수
@@ -75,6 +78,9 @@ function Legend() {
 }
 
 type MapView = 'summary' | 'full'
+
+/** 주소에서 타입을 펼친 대상(되풀이 가능) — `?types=<대상 id>&types=…`. */
+const OPEN_TYPES = 'types'
 
 /** 대상 상태를 조회한 시각 중 가장 오래된 것 — 지도에 보이는 연결 상태가 언제의 것인가. */
 export function oldestCheck(nodes: MapNode[]): string | null {
@@ -99,13 +105,16 @@ export default function RelayMapPage() {
     system: params.get('system') ?? '',
     target: params.get('target') ?? '',
     status: params.get('status') ?? '',
+    type: params.get('type') ?? '',
   }
+  // 타입을 펼친 대상 — 주소에 남겨 새로 고침 · 뒤로 가기에도 그대로.
+  const opened = params.getAll(OPEN_TYPES).join('\n')
   const graph = useMemo(() => (map.data ? buildGraph(map.data) : null), [map.data])
   const visible = useMemo(
     () => (graph ? visibleIds(graph, filter) : null),
-    // 거르기는 주소의 글 셋이다 — 객체가 아니라 그 값이 바뀔 때만 다시 센다.
+    // 거르기는 주소의 글 넷이다 — 객체가 아니라 그 값이 바뀔 때만 다시 센다.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [graph, filter.system, filter.target, filter.status],
+    [graph, filter.system, filter.target, filter.status, filter.type],
   )
 
   const pick = (key: keyof MapFilter | 'view', value: string) => {
@@ -124,14 +133,34 @@ export default function RelayMapPage() {
       : pipelines.length > SUMMARY_AT
         ? 'summary'
         : 'full'
-  const drawn = useMemo(
-    () => (graph && view === 'summary' ? summaryGraph(graph, visible) : graph),
-    [graph, view, visible],
-  )
+  const drawn = useMemo(() => {
+    if (!graph) return null
+    if (view === 'summary') return { graph: summaryGraph(graph, visible), visible: null }
+    return foldTypes(graph, visible, new Set(opened ? opened.split('\n') : []))
+  }, [graph, view, visible, opened])
   const checkedAt = map.data ? oldestCheck(map.data.nodes) : null
+  // 펼치기 · 접기는 그림을 다시 맞추지 않는다 — 보던 자리에서 그 대상의 타입이 펴지고 접힌다.
+  const flowKey = useMemo(() => {
+    const kept = new URLSearchParams(params)
+    kept.delete(OPEN_TYPES)
+    return kept.toString()
+  }, [params])
 
-  /** 원천 시스템 · 대상을 클릭하면 그 경로만 전체 보기로(초점 보기). */
+  /**
+   * 원천 시스템 · 대상을 클릭하면 그 경로만 전체 보기로(초점 보기). 「타입 N개」 는 그 대상의
+   * 타입을 펼치고 접는다.
+   */
   const focus = (node: MapNode) => {
+    const fold = foldOf(node)
+    if (node.kind === 'type' && fold) {
+      const next = new URLSearchParams(params)
+      const rest = next.getAll(OPEN_TYPES).filter((one) => one !== fold.target)
+      next.delete(OPEN_TYPES)
+      for (const one of rest) next.append(OPEN_TYPES, one)
+      if (fold.fold === 'collapsed') next.append(OPEN_TYPES, fold.target)
+      setParams(next, { replace: true })
+      return
+    }
     if (node.kind !== 'system' && node.kind !== 'target') return
     const next = new URLSearchParams(params)
     next.set(node.kind, node.id)
@@ -147,7 +176,7 @@ export default function RelayMapPage() {
     <div className="space-y-4">
       <PageHeader
         title="연결 지도"
-        description="원천 시스템의 API가 어느 파이프라인을 거쳐 어느 Standard Platform의 어떤 타입으로 전송되는지 표시합니다. 파이프라인을 클릭하면 상세 화면이, 원천 시스템이나 대상을 클릭하면 해당 경로만 표시됩니다. 대상 SP의 연결 상태는 5분마다 조회한 값입니다."
+        description="원천 시스템의 API가 어느 파이프라인을 거쳐 어느 Standard Platform의 어떤 타입으로 전송되는지 표시합니다. 파이프라인을 클릭하면 상세 화면이, 원천 시스템이나 대상을 클릭하면 해당 경로만 표시됩니다. 타입이 많은 대상은 '타입 N개'를 클릭하면 각 타입이 표시됩니다. 대상 SP의 연결 상태는 5분마다 조회한 값입니다."
         actions={
           <>
             <Button size="sm" variant="outline" onClick={probeTargets} disabled={map.loading}>
@@ -243,6 +272,19 @@ export default function RelayMapPage() {
               ))}
             </select>
             <select
+              aria-label="타입"
+              className={SELECT}
+              value={filter.type}
+              onChange={(event) => pick('type', event.target.value)}
+            >
+              <option value="">타입 전체</option>
+              {typeOptions(graph).map((one) => (
+                <option key={one} value={one}>
+                  {one}
+                </option>
+              ))}
+            </select>
+            <select
               aria-label="상태"
               className={SELECT}
               value={filter.status}
@@ -274,15 +316,15 @@ export default function RelayMapPage() {
           {shownPipelines.length === 0 ? (
             <EmptyState
               title="필터 조건에 맞는 파이프라인 없음"
-              hint="원천 시스템, 대상, 상태 중 하나를 '전체'로 변경하거나 [필터 해제]를 클릭하세요."
+              hint="원천 시스템, 대상, 타입, 상태 중 하나를 '전체'로 변경하거나 [필터 해제]를 클릭하세요."
             />
           ) : (
             <div className="bg-muted/20 h-[70vh] min-h-[480px] overflow-hidden rounded-md border">
               {/* 거르기가 바뀌면 새로 맞춰 보인다 — 남은 것이 화면 한쪽 구석에 작게 남지 않게. */}
               <RelayFlow
-                key={params.toString()}
-                graph={drawn ?? graph}
-                visible={view === 'summary' ? null : visible}
+                key={flowKey}
+                graph={drawn?.graph ?? graph}
+                visible={drawn ? drawn.visible : visible}
                 onNodeClick={focus}
               />
             </div>

@@ -17,11 +17,18 @@ import type { MapNode } from '@/modules/relay/api'
 
 export const NODE_WIDTH = 216
 export const NODE_HEIGHT = 76
+/** 타입 마디 — 이름 한 줄과 건수만 싣는 작은 칸. 대상 하나가 타입을 많이 받아도 열이 덜 길다. */
+export const TYPE_HEIGHT = 32
+/** 접기 마디(「타입 N개」) — 이름과 펼치기 · 접기 두 줄. */
+export const FOLD_HEIGHT = 48
 /** 열 사이 — 선이 보일 만큼은 띄운다. */
 export const COLUMN_GAP = 64
 export const COLUMN_WIDTH = NODE_WIDTH + COLUMN_GAP
-/** 한 열 안에서 마디 위끝과 다음 마디 위끝 사이. */
-export const ROW_GAP = NODE_HEIGHT + 20
+/** 한 열 안에서 마디 사이의 빈칸 — 타입 열은 좁게. */
+export const ROW_SPACE = 20
+export const TYPE_SPACE = 8
+/** 한 열 안에서 보통 마디 위끝과 다음 마디 위끝 사이. */
+export const ROW_GAP = NODE_HEIGHT + ROW_SPACE
 /** 열 제목이 첫 마디 위로 이만큼. */
 export const HEADER_OFFSET = 40
 
@@ -38,6 +45,14 @@ export interface Point {
   x: number
   y: number
 }
+
+/** 마디의 높이 — 타입 열만 작다(접기 마디는 그보다 조금 크다). */
+export function nodeHeight(node: Pick<MapNode, 'kind' | 'detail'>): number {
+  if (node.kind !== 'type') return NODE_HEIGHT
+  return node.detail && 'fold' in node.detail ? FOLD_HEIGHT : TYPE_HEIGHT
+}
+
+const spaceOf = (kind: string) => (kind === 'type' ? TYPE_SPACE : ROW_SPACE)
 
 interface Link {
   source: string
@@ -72,13 +87,24 @@ const mean = (values: number[]) => values.reduce((sum, one) => sum + one, 0) / v
 
 /**
  * 한 열을 겹치지 않게 — `order` 차례로 세우고 아래로 밀어 띄운 뒤, 민 평균만큼 다시 올린다
- * (아래로만 밀면 긴 열이 통째로 처진다).
+ * (아래로만 밀면 긴 열이 통째로 처진다). y 는 마디의 **가운데**다 — 높이가 다른 마디가 한 줄에
+ * 서도 가운데가 맞는다.
  */
-function settle(order: { id: string; want: number }[], placed: Map<string, number>) {
+function settle(
+  order: { id: string; want: number }[],
+  placed: Map<string, number>,
+  height: (id: string) => number,
+  space: number,
+) {
   if (order.length === 0) return
   const ys: number[] = []
   for (const [at, one] of order.entries()) {
-    ys.push(at === 0 ? one.want : Math.max(one.want, ys[at - 1] + ROW_GAP))
+    if (at === 0) {
+      ys.push(one.want)
+      continue
+    }
+    const gap = (height(order[at - 1].id) + height(one.id)) / 2 + space
+    ys.push(Math.max(one.want, ys[at - 1] + gap))
   }
   const drift = mean(ys.map((y, at) => y - order[at].want))
   for (const [at, one] of order.entries()) placed.set(one.id, ys[at] - drift)
@@ -113,6 +139,8 @@ function pipelineOrder(nodes: MapNode[], out: Map<string, string[]>, kindOf: Map
  */
 export function layout(nodes: MapNode[], links: Link[]): Map<string, Point> {
   const kindOf = new Map(nodes.map((one) => [one.id, one.kind]))
+  const heights = new Map(nodes.map((one) => [one.id, nodeHeight(one)]))
+  const height = (id: string) => heights.get(id) ?? NODE_HEIGHT
   const { out, into } = neighbours(links, new Set(kindOf.keys()))
   const columns = new Map<number, string[]>()
   for (const one of nodes) {
@@ -131,7 +159,7 @@ export function layout(nodes: MapNode[], links: Link[]): Map<string, Point> {
       const right = (out.get(id) ?? []).filter((one) => y.has(one)).map((one) => y.get(one)!)
       return { id, index, want: right.length ? mean(right) : bottom() }
     })
-    settle(order.sort(byWant), y)
+    settle(order.sort(byWant), y, height, ROW_SPACE)
   }
 
   // 3. 오른쪽 — 대상은 제 파이프라인들의 가운데, 그 뒤는 제 왼쪽 이웃 둘레에 부채꼴로. 부채는
@@ -148,22 +176,31 @@ export function layout(nodes: MapNode[], links: Link[]): Map<string, Point> {
         return { id, index, want, group: want, at: index }
       }
       const parent = left[0]
-      const siblings = (out.get(parent) ?? []).filter((one) => kindOf.get(one) === kindOf.get(id))
+      const kind = kindOf.get(id) ?? ''
+      const siblings = (out.get(parent) ?? []).filter((one) => kindOf.get(one) === kind)
       const at = siblings.indexOf(id)
-      const want = y.get(parent)! + (at - (siblings.length - 1) / 2) * ROW_GAP
+      // 부채의 너비 — 형제의 높이를 쌓은 것. 가운데가 부모의 가운데에 온다.
+      const step = (one: string) => height(one) + spaceOf(kind)
+      const before = siblings.slice(0, at).reduce((sum, one) => sum + step(one), 0)
+      const span = siblings.reduce((sum, one) => sum + step(one), 0) - spaceOf(kind)
+      const want = y.get(parent)! - span / 2 + before + height(id) / 2
       return { id, index, want, group: y.get(parent)!, at }
     })
+    const kinds = new Set(order.map((one) => kindOf.get(one.id) ?? ''))
     settle(
       order.sort((a, b) => a.group - b.group || a.at - b.at || a.index - b.index),
       y,
+      height,
+      kinds.size === 1 && kinds.has('type') ? TYPE_SPACE : ROW_SPACE,
     )
   }
 
-  // 위끝을 0 으로 — 열 제목이 그 위에 선다.
-  const top = Math.min(...y.values())
+  // 위끝을 0 으로 — 열 제목이 그 위에 선다. 여기까지 y 는 가운데였다.
+  const tops = new Map(nodes.map((one) => [one.id, (y.get(one.id) ?? 0) - height(one.id) / 2]))
+  const top = Math.min(...tops.values())
   const placed = new Map<string, Point>()
   for (const one of nodes) {
-    placed.set(one.id, { x: columnOf(one.kind) * COLUMN_WIDTH, y: (y.get(one.id) ?? 0) - top })
+    placed.set(one.id, { x: columnOf(one.kind) * COLUMN_WIDTH, y: tops.get(one.id)! - top })
   }
   return placed
 }

@@ -99,6 +99,23 @@ export function sampleMap(): RelayMap {
 }
 
 /**
+ * 위 지도의 자주검증 Datahub 에 plm-models 가 보내는 타입을 `count` 개 더한다(`plm_extra_1` …, 건수 1씩) —
+ * 타입이 많은 대상. 선은 맨 뒤에 붙인다 — 서버의 차례대로라면 그 대상으로 마지막에 보낸 파이프라인의
+ * 몫이다(plm-models).
+ */
+export function withManyTypes(map: RelayMap, count: number): RelayMap {
+  const ids = Array.from({ length: count }, (_, at) => `plm_extra_${at + 1}`)
+  return {
+    ...map,
+    nodes: [
+      ...map.nodes,
+      ...ids.map((label) => node({ id: `type:hub:${label}`, kind: 'type', label, sub: '자주검증 Datahub' })),
+    ],
+    edges: [...map.edges, ...ids.map((label) => edge('target:hub', `type:hub:${label}`, 1))],
+  }
+}
+
+/**
  * 위 지도에 초안 하나를 더한다 — AI(MCP)가 지은 정의 판이 아직 안 켜진 새 파이프라인. 돌지 않으므로
  * 건수도 레시피(타입)도 없다.
  */

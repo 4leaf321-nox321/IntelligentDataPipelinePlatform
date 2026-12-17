@@ -8,8 +8,21 @@
 import { describe, expect, it } from 'vitest'
 
 import type { MapNode } from '@/modules/relay/api'
-import { sampleMap } from '@/modules/relay/fixtures'
-import { COLUMN_WIDTH, ROW_GAP, columnHeaders, columnOf, edgeWidth, layout } from '@/modules/relay/layout'
+import { sampleMap, withManyTypes } from '@/modules/relay/fixtures'
+import { buildGraph } from '@/modules/relay/graph'
+import { foldTypes } from '@/modules/relay/fold'
+import {
+  COLUMN_WIDTH,
+  FOLD_HEIGHT,
+  NODE_HEIGHT,
+  ROW_GAP,
+  TYPE_HEIGHT,
+  columnHeaders,
+  columnOf,
+  edgeWidth,
+  layout,
+  nodeHeight,
+} from '@/modules/relay/layout'
 
 const map = sampleMap()
 const placed = layout(map.nodes, map.edges)
@@ -39,18 +52,41 @@ describe('흐름도 자리', () => {
   })
 
   it('한 열 안에서 겹치지 않고, 맨 위가 0 이다', () => {
-    const columns = new Map<number, number[]>()
+    const columns = new Map<number, MapNode[]>()
     for (const one of map.nodes) {
       const column = columnOf(one.kind)
-      columns.set(column, [...(columns.get(column) ?? []), y(one.id)])
+      columns.set(column, [...(columns.get(column) ?? []), one])
     }
-    for (const ys of columns.values()) {
-      const sorted = [...ys].sort((a, b) => a - b)
+    for (const nodes of columns.values()) {
+      const sorted = [...nodes].sort((a, b) => y(a.id) - y(b.id))
       for (let at = 1; at < sorted.length; at += 1) {
-        expect(sorted[at] - sorted[at - 1]).toBeGreaterThanOrEqual(ROW_GAP)
+        expect(y(sorted[at].id)).toBeGreaterThanOrEqual(y(sorted[at - 1].id) + nodeHeight(sorted[at - 1]))
       }
     }
     expect(Math.min(...[...placed.values()].map((one) => one.y))).toBe(0)
+  })
+
+  it('타입은 작은 칸 — 접기 마디는 그보다 조금 크고, 그 밖은 보통 칸', () => {
+    const type = map.nodes.find((one) => one.kind === 'type')!
+    expect(nodeHeight(type)).toBe(TYPE_HEIGHT)
+    expect(nodeHeight({ kind: 'type', detail: { fold: 'collapsed' } })).toBe(FOLD_HEIGHT)
+    expect(nodeHeight({ kind: 'target', detail: {} })).toBe(NODE_HEIGHT)
+    // 작은 칸도 가운데가 대상의 가운데 둘레에 — 세 형제의 가운데 것이 대상과 같은 높이.
+    const middle = y('type:hub:plm_project') + TYPE_HEIGHT / 2
+    expect(Math.abs(middle - (y('target:hub') + NODE_HEIGHT / 2))).toBeLessThan(ROW_GAP / 2)
+  })
+
+  it('펼친 대상은 부채 맨 위에 접기 마디, 그 아래 타입들이 겹치지 않고 붙어 선다', () => {
+    const graph = buildGraph(withManyTypes(sampleMap(), 5))
+    const folded = foldTypes(graph, null, new Set(['target:hub'])).graph
+    const at = layout(folded.nodes, folded.edges)
+    const hub = folded.out.get('target:hub')!.filter((id) => folded.byId.get(id)?.kind === 'type')
+    expect(hub[0]).toBe('fold:target:hub')
+    const tops = hub.map((id) => at.get(id)!.y)
+    expect(tops).toEqual([...tops].sort((a, b) => a - b))
+    // 작은 칸끼리는 칸 높이에 좁은 빈칸만큼 — 보통 칸의 줄 간격보다 촘촘하다.
+    expect(tops[2] - tops[1]).toBeLessThan(ROW_GAP)
+    expect(tops[2] - tops[1]).toBeGreaterThanOrEqual(TYPE_HEIGHT)
   })
 
   it('타입은 제 대상 둘레에 형제끼리 붙어 선다 — 이웃 대상의 것과 엇갈리지 않게', () => {

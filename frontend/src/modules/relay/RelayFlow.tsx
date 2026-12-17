@@ -19,14 +19,8 @@ import type { ColumnFlowNode, RelayFlowNode } from '@/modules/relay/FlowNodes'
 import { edgeWeight } from '@/modules/relay/graph'
 import type { FlowEdge, RelayGraph } from '@/modules/relay/graph'
 import type { MapNode } from '@/modules/relay/api'
-import {
-  HEADER_OFFSET,
-  NODE_HEIGHT,
-  NODE_WIDTH,
-  columnHeaders,
-  edgeWidth,
-  layout,
-} from '@/modules/relay/layout'
+import { foldOf } from '@/modules/relay/fold'
+import { HEADER_OFFSET, NODE_WIDTH, columnHeaders, edgeWidth, layout, nodeHeight } from '@/modules/relay/layout'
 import { statusTone } from '@/shared/components/StatusBadge'
 import type { Tone } from '@/shared/components/StatusBadge'
 
@@ -65,7 +59,8 @@ const EDGE_TONE: Record<Tone, string> = {
 const DASHED = new Set(['pending', 'draft'])
 
 function toFlowEdge(edge: FlowEdge, graph: RelayGraph, visible: Set<string> | null): Edge {
-  const beyond = graph.byId.get(edge.target)?.kind === 'downstream'
+  const into = graph.byId.get(edge.target)
+  const beyond = into?.kind === 'downstream'
   const tone = edge.status ? statusTone('relay_pipeline', edge.status) : 'neutral'
   const weight = edgeWeight(edge, visible ?? undefined)
   return {
@@ -81,8 +76,20 @@ function toFlowEdge(edge: FlowEdge, graph: RelayGraph, visible: Set<string> | nu
     },
     focusable: false,
     selectable: false,
+    // 펼친 대상의 「접기」 마디는 부채의 맨 위 자리만 잡는다 — 선은 그 아래 타입들로 간다.
+    hidden: into ? foldOf(into)?.fold === 'expanded' : false,
     ariaLabel: weight ? `${weight.toLocaleString()}건` : undefined,
   }
+}
+
+/** 타입 마디에 실을 건수 — 그리로 오는 선의 몫(보이는 파이프라인 것만). */
+function sentInto(graph: RelayGraph, visible: Set<string> | null): Map<string, number> {
+  const sent = new Map<string, number>()
+  for (const edge of graph.edges) {
+    if (graph.byId.get(edge.target)?.kind !== 'type') continue
+    sent.set(edge.target, (sent.get(edge.target) ?? 0) + edgeWeight(edge, visible ?? undefined))
+  }
+  return sent
 }
 
 export function RelayFlow({
@@ -91,7 +98,10 @@ export function RelayFlow({
   onNodeClick,
 }: {
   graph: RelayGraph
-  /** 노드를 클릭했을 때 — 원천 시스템 · 대상의 초점 보기. 파이프라인은 노드 안의 링크로 간다. */
+  /**
+   * 노드를 클릭했을 때 — 원천 시스템 · 대상의 초점 보기, 「타입 N개」 의 펼치기 · 접기. 파이프라인은
+   * 노드 안의 링크로 간다.
+   */
   onNodeClick?: (node: MapNode) => void
   /** 거르기에 남은 마디 — null 이면 전부. */
   visible: Set<string> | null
@@ -102,13 +112,14 @@ export function RelayFlow({
       (one) => !visible || (visible.has(one.source) && visible.has(one.target)),
     )
     const placed = layout(shown, shownEdges)
+    const sent = sentInto(graph, visible)
     const cards: RelayFlowNode[] = shown.map((one) => ({
       id: one.id,
       type: 'relay',
       position: placed.get(one.id) ?? { x: 0, y: 0 },
-      data: { node: one },
+      data: { node: one, sent: sent.get(one.id) },
       width: NODE_WIDTH,
-      height: NODE_HEIGHT,
+      height: nodeHeight(one),
       draggable: false,
       selectable: false,
       connectable: false,

@@ -23,6 +23,7 @@ import {
   statusOptions,
   systemRows,
   targetRows,
+  typeOptions,
   visibleIds,
 } from '@/modules/relay/graph'
 
@@ -75,6 +76,16 @@ describe('지도 읽기', () => {
     expect(visible.has('pipeline:plm-tasks')).toBe(false)
     // 대상이 남으면 그 너머도 — 그 대상을 바꾸면 영향을 받는 곳이다.
     expect(visible.has('downstream:hub:report')).toBe(true)
+  })
+
+  it('타입으로 거르면 그 타입을 보내는 파이프라인의 길과 그 타입만 남는다', () => {
+    const visible = visibleIds(graph, { ...NO_FILTER, type: 'plm_task' })!
+    expect(visible.has('pipeline:plm-tasks')).toBe(true)
+    expect(visible.has('pipeline:plm-models')).toBe(false)
+    expect(visible.has('type:hub:plm_task')).toBe(true)
+    // 같은 파이프라인이 보내는 다른 타입은 빠진다 — 고른 타입만.
+    expect(visible.has('type:hub:plm_project')).toBe(false)
+    expect(typeOptions(graph)).toEqual(['lot', 'plm_model', 'plm_project', 'plm_task'])
   })
 
   it('표들은 같은 지도에서 — 파이프라인 · 원천 · 대상', () => {

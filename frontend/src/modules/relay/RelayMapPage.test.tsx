@@ -4,12 +4,12 @@
  * 흐름도(React Flow)를 흉내 내지 않고 그대로 띄운다 — 마디에 크기를 주므로 재기 전에도 그려진다.
  */
 
-import { render, screen, waitFor, within } from '@testing-library/react'
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { MemoryRouter } from 'react-router-dom'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
-import { sampleMap, withDraft } from '@/modules/relay/fixtures'
+import { sampleMap, withDraft, withManyTypes } from '@/modules/relay/fixtures'
 
 const relayApi = vi.hoisted(() => ({ map: vi.fn() }))
 vi.mock('@/modules/relay/api', async (importOriginal) => ({
@@ -37,7 +37,6 @@ describe('연결 지도', () => {
     // 거르기의 고를 것에도 같은 이름이 있다 — 그림 안에서 찾는다.
     const flow = within(document.querySelector<HTMLElement>('.react-flow')!)
     for (const label of ['PLM', 'MES', 'GET /tasks · plm.local', '자주검증 Datahub', 'plm_model', '리포트 아카이브']) {
-      // 대상 이름은 그 타입 마디의 작은 글에도 선다.
       expect(flow.getAllByText(label).length).toBeGreaterThan(0)
     }
     // 열 제목이 그림 안에 선다.
@@ -102,6 +101,43 @@ describe('연결 지도', () => {
 
     await userEvent.click(screen.getByRole('button', { name: '필터 해제' }))
     expect(await screen.findByText('plm-tasks')).toBeInTheDocument()
+  })
+
+  it('타입이 많은 대상은 「타입 N개」 하나로 서고, 누르면 그 대상의 타입만 표시하고 다시 숨긴다', async () => {
+    relayApi.map.mockResolvedValue(withManyTypes(sampleMap(), 5))
+    await mount()
+    await screen.findByText('plm-tasks')
+    const flow = () => within(document.querySelector<HTMLElement>('.react-flow')!)
+    expect(flow().getByText('타입 8개')).toBeInTheDocument()
+    expect(flow().queryByText('plm_task')).not.toBeInTheDocument()
+    // 타입이 적은 대상은 그대로, 건수는 타입 곁에.
+    expect(flow().getByText('lot')).toBeInTheDocument()
+    expect(screen.getByText(/타입이 5개를 넘는 대상은 '타입 N개' 하나로 표시/)).toBeInTheDocument()
+
+    // 흐름도 안은 click 만 보낸다 — mousedown 은 끌기(d3-zoom)가 받아 시험 환경에서 창을 찾다 깨진다.
+    fireEvent.click(flow().getByText('타입 8개'))
+    expect(await flow().findByText('plm_task')).toBeInTheDocument()
+    expect(flow().getByText('plm_extra_5')).toBeInTheDocument()
+    expect(flow().getByText('타입 숨김')).toBeInTheDocument()
+    expect(flow().getAllByTestId('relay-node-type')).toHaveLength(9)
+
+    fireEvent.click(flow().getByText('타입 숨김'))
+    await waitFor(() => expect(flow().queryByText('plm_task')).not.toBeInTheDocument())
+    expect(flow().getByText('타입 표시')).toBeInTheDocument()
+  })
+
+  it('타입으로 거르면 그 타입을 보내는 파이프라인만 남는다', async () => {
+    relayApi.map.mockResolvedValue(withManyTypes(sampleMap(), 5))
+    await mount()
+    await screen.findByText('plm-tasks')
+    await userEvent.selectOptions(screen.getByLabelText('타입'), 'plm_task')
+    await waitFor(() => expect(screen.queryByText('plm-models')).not.toBeInTheDocument())
+    const flow = within(document.querySelector<HTMLElement>('.react-flow')!)
+    expect(flow.getByText('plm-tasks')).toBeInTheDocument()
+    // 남은 타입이 하나라 접지 않는다.
+    expect(flow.getByText('plm_task')).toBeInTheDocument()
+    expect(flow.queryByText(/^타입 \d+개$/)).not.toBeInTheDocument()
+    expect(screen.getByText(/파이프라인 1 \/ 3/)).toBeInTheDocument()
   })
 
   it('요약 보기는 원천 시스템 · 대상의 짝마다 파이프라인을 모으고, 그룹은 그 경로의 전체 보기로 간다', async () => {

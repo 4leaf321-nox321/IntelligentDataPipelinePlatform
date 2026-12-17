@@ -167,20 +167,34 @@ export function targetRows(graph: RelayGraph): TargetRow[] {
   }))
 }
 
-/** 필터 — 빈 문자열이면 그 축은 필터하지 않는다. 상태의 `ATTENTION_FILTER` 는 '확인 필요만'이다. */
+/**
+ * 필터 — 빈 문자열이면 그 축은 필터하지 않는다. 상태의 `ATTENTION_FILTER` 는 '확인 필요만'이다.
+ * `type` 은 타입의 이름(slug) — 대상이 달라도 같은 이름이면 함께 걸린다.
+ */
 export interface MapFilter {
   system: string
   target: string
   status: string
+  type: string
 }
 
 /** 상태 필터의 '확인 필요만' — 실패 · 중단 · 지연 · 적용 대기 · 대상 불일치 등(`board.needsAttention`). */
 export const ATTENTION_FILTER = 'attention'
 
-export const NO_FILTER: MapFilter = { system: '', target: '', status: '' }
+export const NO_FILTER: MapFilter = { system: '', target: '', status: '', type: '' }
 
 export function isFiltered(filter: MapFilter): boolean {
-  return Boolean(filter.system || filter.target || filter.status)
+  return Boolean(filter.system || filter.target || filter.status || filter.type)
+}
+
+/** 파이프라인이 보내는 타입의 이름 — 대상 → 타입 선 중 그 파이프라인 몫이 있는 것. */
+function typesSentBy(graph: RelayGraph, pipeline: string): Set<string> {
+  const found = new Set<string>()
+  for (const edge of graph.edges) {
+    const to = graph.byId.get(edge.target)
+    if (to?.kind === 'type' && edge.parts.some((one) => one.owner === pipeline)) found.add(to.label)
+  }
+  return found
 }
 
 /**
@@ -196,7 +210,8 @@ export function visibleIds(graph: RelayGraph, filter: MapFilter): Set<string> | 
       (!filter.system || row.systems.some((one) => one.id === filter.system)) &&
       (!filter.target || row.targets.some((one) => one.id === filter.target)) &&
       (!filter.status ||
-        (filter.status === ATTENTION_FILTER ? needsAttention(row) : row.node.status === filter.status)),
+        (filter.status === ATTENTION_FILTER ? needsAttention(row) : row.node.status === filter.status)) &&
+      (!filter.type || typesSentBy(graph, row.node.id).has(filter.type)),
   )
   const visible = new Set<string>()
   for (const row of kept) {
@@ -208,10 +223,18 @@ export function visibleIds(graph: RelayGraph, filter: MapFilter): Set<string> | 
     const to = graph.byId.get(edge.target)
     if (from?.kind !== 'target' || !visible.has(from.id)) continue
     if (to?.kind === 'downstream') visible.add(to.id)
+    if (filter.type && to?.label !== filter.type) continue
     if (to?.kind === 'type' && edge.parts.some((one) => one.owner === null || visible.has(one.owner)))
       visible.add(to.id)
   }
   return visible
+}
+
+/** 타입 거르기의 고를 것 — 지금 지도에 있는 타입의 이름, 가나다 · 알파벳 차례. */
+export function typeOptions(graph: RelayGraph): string[] {
+  return [...new Set(nodesOfKind(graph, 'type').map((one) => one.label))].sort((a, b) =>
+    a.localeCompare(b),
+  )
 }
 
 /** 상태 거르기의 고를 것 — 지금 지도에 있는 상태만, 서버가 붙인 말로. */
