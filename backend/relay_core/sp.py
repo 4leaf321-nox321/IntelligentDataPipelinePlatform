@@ -1,12 +1,13 @@
 """틀(StandardPlatform)의 정제 도구를 부르는 **자리 하나**.
 
-`vendor/sp_pipeline/` 은 SP 의 `pipeline/sp_pipeline.py` · `sp_table.py` 를 판을 고정해 옮긴
-사본이다(`VERSION` 에 태그 · 커밋 · 해시). **고치지 않는다** — 고칠 것은 SP 에서 고치고
-`scripts/sync_sp_pipeline.sh` 로 다시 가져온다. 두 도구는 SP 의 백엔드 시험이 실제 API 와 함께
-지킨다(ADR 0001 「흡수하지 않는다」).
+`vendor/sp_pipeline/` 은 SP 의 `pipeline/` 의 `sp_pipeline.py` · `sp_table.py` · `sp_work.py`
+를 판을 고정해 옮긴 사본이다(`VERSION` 에 태그 · 커밋 · 해시). **고치지 않는다** — 고칠 것은
+SP 에서 고치고 `scripts/sync_sp_pipeline.sh` 로 다시 가져온다. 도구는 SP 의 백엔드 시험이 실제
+API 와 함께 지킨다(ADR 0001 「흡수하지 않는다」).
 
-`sp_table` 이 `import sp_pipeline` 으로 짝을 찾으므로 그 폴더를 경로에 한 번 올린다. 둘 다 표준
-라이브러리만 쓰고 타입 표시가 없어 여기서는 `Any` 로 받는다.
+`sp_table` 이 `import sp_pipeline` · `import sp_work` 로 짝을 찾으므로 그 폴더를 경로에 한 번
+올린다. `sp_work` 는 사람이 손으로 도는 작업 폴더(키트)의 것이라 중계는 직접 부르지 않는다.
+모두 표준 라이브러리만 쓰고 타입 표시가 없어 여기서는 `Any` 로 받는다.
 """
 
 from __future__ import annotations
@@ -32,6 +33,14 @@ def _modules() -> tuple[Any, Any]:
 
 
 pipeline, table = _modules()
+
+#: 행의 근거(`_source` → 묶음의 `sources`, SP ADR 0110 · 도구 v0.4.112)는 **싣지 않는다** —
+#: 틀의 `payload` 가 행마다 부르는 자리를 비운다. 중계의 `_source` 는 실행마다 이름이 다른 원천
+#: 사본(`<때>.source.csv`)의 행 번호라 대상 SP 의 사람에게 뜻이 없고, 실으면 **같은 내용도
+#: 실행마다 지문이 달라** 같은 계획을 또 올린다(대기 계획과 견주는 `digest`). 행 하나에 수십
+#: 바이트라 60만 행이면 묶음이 수십 MB 는다. 어디서 왔는지는 원천 기록(`origin`, SP ADR 0087)이
+#: 맡는다. 지문 · 크기를 흘려 재는 `bundle.payload` 도 근거를 싣지 않는 모양으로 잰다.
+pipeline.row_evidence = lambda row, shas: None
 
 #: 대상 SP 의 작업이 「대기」 로 이만큼 이어져야 「워커가 꺼졌다」 고 멈춘다(초). 틀의 도구는
 #: 120초다 — 사람이 손으로 돌릴 때 맞춘 값이다. 대상 SP 의 워커는 자기 일도 한다: 큰 첫 적재가

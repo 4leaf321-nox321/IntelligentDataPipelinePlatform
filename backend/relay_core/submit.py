@@ -123,7 +123,10 @@ class Submitter:
         (SP ADR 0087). **지문에는 안 넣는다** — 실행마다 번호가 달라, 넣으면 같은 계획을 또
         올리지 않는 비교(`digest`)가 늘 「다르다」 가 된다. 옛 SP 는 모르는 칸이라 무시한다."""
         loaded = sp.pipeline.load(run)
-        errors = list(sp.pipeline.validate(loaded).errors)
+        # 이름(label)이 빈 행은 대상에 **이미 있는** 객체를 고치는 행이면 된다 — 틀의 미리
+        # 보기와 같이 대상에 묻는다(`known_on`, 도구 v0.4.107). 안 물으면 늘 오류로 막힌다.
+        known = sp.pipeline.known_on(self.target.server, self.target.token)
+        errors = list(sp.pipeline.validate(loaded, known=known).errors)
         if graves_only(loaded):
             errors = [one for one in errors if not one.startswith(EMPTY)]
         if errors:
@@ -161,9 +164,10 @@ class Submitter:
 
     def applied(self, job_id: str) -> bool | None:
         """그 계획의 적용이 **시작됐나**(끝났거나 대기 · 실행 중) — 못 닿으면 None(모른다).
-        기준을 올리는 데는 쓰지 않는다 — 그것은 `landed`."""
-        result = sp.pipeline.plan_applied(self.target.server, self.target.token, job_id)
-        return None if result is None else bool(result)
+        기준을 올리는 데는 쓰지 않는다 — 그것은 `landed`. 계획 작업의 `applied_by` 로 본다(틀의
+        `plan_applied` 와 같은 것 — 도구 v0.4.108 에서 없어졌다)."""
+        plan = self._probe(f"/api/jobs/{job_id}")
+        return None if plan is None else bool(plan.get("applied_by"))
 
     def apply_status(self, job_id: str) -> str | None:
         """그 계획의 적용 상태(`apply_status`) — 못 닿으면 None."""
@@ -210,7 +214,9 @@ class Submitter:
         return answer if status == 200 and isinstance(answer, dict) else None
 
     def _ask(self, method: str, path: str) -> tuple[int, Any]:
-        """짧은 요청 하나(`PROBE_SECONDS`) — 못 닿으면 (0, None)."""
+        """짧은 요청 하나(`PROBE_SECONDS`) — 못 닿으면 (0, None). 2xx 인데 JSON 이 아닌
+        답(포털의 로그인 화면)이나 다른 자리를 가리키는 주소면 틀의 전송이 `Stop` 을 던진다
+        (도구 v0.4.108 · v0.4.110) — 그것도 「모른다」 다."""
         headers = {"Authorization": f"Bearer {self.target.token}", "X-Client": "datarelay"}
         url = f"{self.target.server.rstrip('/')}{path}"
         pipeline = sp.pipeline
@@ -221,7 +227,7 @@ class Submitter:
                 )
             else:
                 status, answer = pipeline.SEND(method, url, headers, None)
-        except (OSError, ValueError):
+        except (OSError, ValueError, pipeline.Stop):
             return 0, None
         return int(status), answer
 

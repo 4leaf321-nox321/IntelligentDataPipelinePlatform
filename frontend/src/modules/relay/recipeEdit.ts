@@ -4,6 +4,7 @@
  * 칸의 규칙(값 뽑기)은 틀의 변환기(`sp_table`)가 읽는 모양 그대로다:
  *
  *     {"column": "열", "map": {...}, "date": true, "upper": true, "blank": [...]}   열
+ *     {"column": "열", "number": {"unit": "kg", "accept": {"g": 0.001}}}          열 — 단위를 떼어 숫자로(본문에서)
  *     {"key_of": "타입"}                                                            다른 타입의 식별자
  *     {"value": "글"}                                                               고정값
  *     {"collect" | "join": {...}} · {"parser": ...} · {"match": ...}                화면에서는 읽기만
@@ -52,7 +53,7 @@ export function withKind(spec: Spec | undefined, kind: Exclude<RuleKind, 'comple
   if (kind === 'key_of') return { key_of: spec?.key_of ?? '' }
   if (kind === 'value') return { value: spec?.value ?? '' }
   const kept: Spec = { column: spec?.column ?? '' }
-  for (const name of ['map', 'date', 'upper', 'blank'] as const) {
+  for (const name of ['map', 'date', 'upper', 'blank', 'number'] as const) {
     if (spec && name in spec) kept[name] = spec[name]
   }
   return kept

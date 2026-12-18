@@ -18,6 +18,7 @@ from relay_core import autoapply, compute, intake
 from relay_core.autoapply import Policy
 from relay_core.definition import FORMAT, DefinitionError, check_adapter, column_default
 from relay_core.schedule import Reconcile, ScheduleError, check, check_reconcile, label
+from relay_core.trace import number_text
 
 
 @dataclass
@@ -91,6 +92,8 @@ def _transform(spec: dict[str, Any]) -> str:
         parts.append("대문자 변환")
     if spec.get("date"):
         parts.append("날짜 변환")
+    if "number" in spec:
+        parts.append(number_text(spec["number"]))
     if spec.get("map"):
         parts.append(f"값 매핑 {len(spec['map'])}개")
     if spec.get("blank"):

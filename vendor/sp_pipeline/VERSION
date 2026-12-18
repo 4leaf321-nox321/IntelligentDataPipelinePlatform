@@ -1,5 +1,6 @@
 source=StandardPlatform/pipeline
-tag=v0.4.72
-commit=ab41cff
-9742845c6781c5da7780e6e91f3acd23e4ed4c4df0e2ea845479c1bf6df3af8a  vendor/sp_pipeline/sp_pipeline.py
-56a834f5d2c32bea14f9bd48bb474ae0ef8782d9a6bf487ba72b45233432544e  vendor/sp_pipeline/sp_table.py
+tag=v0.4.122
+commit=796dadb
+ac74873652e60db9cc618fe8580a48893924690b2284527155777fb1229b4f73  vendor/sp_pipeline/sp_pipeline.py
+c597d375f7342ce484b2d60da3856af099eabe963557e26605def3bf8cf8b583  vendor/sp_pipeline/sp_table.py
+4e9455f55fb7002dd284ec4ba01942144d8e9a1499593f16c4f9b7c75c04c4bf  vendor/sp_pipeline/sp_work.py

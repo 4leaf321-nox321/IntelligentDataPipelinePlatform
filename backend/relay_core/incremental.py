@@ -111,7 +111,10 @@ def _code() -> bytes:
     """변환하는 코드의 지문 — 판을 올려 변환이 달라졌으면, 옛 코드가 만든 출력에 이어 붙이지
     않고 전체로 다시 만든다."""
     digest = hashlib.sha256()
-    for module in (sp.pipeline, sp.table, table, compute, aliases, spill, records, mirror):
+    # 틀의 사본은 폴더째 — `sp_table` 이 부르는 `sp_work` 까지(도구 v0.4.104).
+    for file in sorted(sp.VENDOR.glob("*.py")):
+        digest.update(file.read_bytes())
+    for module in (table, compute, aliases, spill, records, mirror):
         digest.update(Path(str(module.__file__)).read_bytes())
     digest.update(Path(__file__).read_bytes())
     return digest.digest()
@@ -357,11 +360,17 @@ def _read_order(folder: Path, phase: int) -> Iterator[int]:
 
 
 def _plain_stats(mapping: Any) -> dict[str, Any]:
-    """틀의 통계를 평범한 사전으로 — 색인에 적고 다시 세운다(틀의 클래스에 기대지 않게)."""
+    """틀의 통계를 평범한 사전으로 — 색인에 적고 다시 세운다(틀의 클래스에 기대지 않게).
+    `converted` 는 칸마다 단위를 바꿔 넣은 수(`number` 규칙, 도구 v0.4.119)."""
     return {
         "stats": {
             at: {what: Counter(found) for what, found in one.problems.items()}
             for at, one in mapping.stats.items()
+        },
+        "converted": {
+            at: Counter(one.converted)
+            for at, one in mapping.stats.items()
+            if getattr(one, "converted", None)
         },
         "match": {
             at: {
@@ -416,6 +425,13 @@ def _combine(
                 continue
             merged[at] = one
         out[group] = merged
+    converted: dict[Any, Any] = {}
+    groups = [one.get("converted") or {} for one in (base, minus, plus)]
+    for at in {*groups[0], *groups[1], *groups[2]}:
+        found = _add(groups[0].get(at), groups[1].get(at), groups[2].get(at))
+        if found:
+            converted[at] = found
+    out["converted"] = converted
     out["types"] = [
         {
             "objects": b["objects"] - m["objects"] + p["objects"],
@@ -478,9 +494,15 @@ def _combine_one(base: Any, minus: Any, plus: Any, group: str) -> Any:
 
 
 def _report_stats(totals: dict[str, Any]) -> tuple[dict[Any, Any], dict[Any, Any]]:
-    """`_report` 가 읽는 모양으로 — `mapping.stats` · `mapping.match_stats`."""
+    """`_report` 가 읽는 모양으로 — `mapping.stats`(칸마다 문제 · 단위를 바꾼 수) ·
+    `mapping.match_stats`. 단위만 바꾼 칸(문제 없음)도 보고서에 나온다 — 틀과 같이."""
+    converted = totals.get("converted") or {}
     stats = {
-        at: SimpleNamespace(problems=dict(found)) for at, found in totals["stats"].items()
+        at: SimpleNamespace(
+            problems=dict(totals["stats"].get(at) or {}),
+            converted=Counter(converted.get(at) or {}),
+        )
+        for at in {*totals["stats"], *converted}
     }
     match = {
         at: SimpleNamespace(

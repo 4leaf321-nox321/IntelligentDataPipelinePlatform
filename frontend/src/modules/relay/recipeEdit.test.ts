@@ -52,6 +52,11 @@ describe('레시피 편집 규칙', () => {
     expect(withKind({ column: 'KIND', map: { A: '양산' } }, 'value')).toEqual({ value: '' })
     expect(withKind({ key_of: 'x' }, 'column')).toEqual({ column: '' })
     expect(withKind({ column: 'D', date: true, extra: 1 }, 'column')).toEqual({ column: 'D', date: true })
+    // 단위를 떼어 숫자로(`number`, 틀의 변환기) — 열 규칙의 옵션이라 남긴다.
+    expect(withKind({ column: 'W', number: { unit: 'kg' } }, 'column')).toEqual({
+      column: 'W',
+      number: { unit: 'kg' },
+    })
   })
 
   it('대응은 줄로 — 빈 원천 값은 버리고, 줄이 없으면 map 을 지운다', () => {

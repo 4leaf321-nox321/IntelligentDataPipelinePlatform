@@ -444,9 +444,13 @@ python sp_pipeline.py validate runs/2026-09-13-plm-models      # 이후 단계�
   `collect`, `join`이 없으면 값이 다른 속성은 **미해결**입니다. 어느 값이 맞는지 도구가 판단할 수 없기
   때문입니다. 값이 달라도 되는 속성은 두 방식 중 하나로 적습니다.
 
-  `column`의 옵션: `upper`(대문자 변환), `blank`(빈 값으로 처리할 값 목록), `date`(`YYYY-MM-DD`, `.`, `/` → ISO,
-  아니면 비우고 보고서에 기록), `map`(값 → 값. `<date>`는 날짜 형식, `<blank>`는 빈 값. 값 매핑에 없는 값은 비우고
-  보고서에 기록).
+  `column`의 옵션: `upper`(대문자 변환), `blank`(빈 값으로 처리할 값 목록), `date`(날짜만 적힌 값 → ISO 날짜.
+  `YYYY-MM-DD`, `.`, `/`, `YYYYMMDD`, `YYYY년 M월 D일`, 연월(`YYYY-MM`, `YYYY년 M월`, `YYYYMM`)은 그 달 1일. 시각이
+  붙었거나 없는 날이면 비우고 보고서에 기록), `map`(값 → 값. `<date>`는 날짜 형식, `<blank>`는 빈 값. 값 매핑에 없는
+  값은 비우고 보고서에 기록), `number`(값의 단위를 떼어 숫자로. `{"unit": "kg", "accept": {"g": 0.001}}` — `unit`과
+  같은 단위거나 단위가 없으면 그대로, `accept`의 단위면 그 배수를 곱합니다. `scale`은 모든 값에 곱할 배수입니다.
+  그 밖의 단위, 숫자가 아닌 값은 비우고 보고서에 기록합니다. 바꾼 수는 보고서의 '단위를 바꿔 넣음'에 나옵니다.
+  `date`, `map`, `match`와 함께 쓰지 않습니다).
 - `key`가 빈 행은 그 타입에서 건너뜁니다(보고서에 건수 기록). `label`을 적지 않으면 `key`와 같습니다.
 - **참조 대조**: 코어(대상에서 받은 PLM 기준정보)를 가리키는 속성은 `column`에 `match`를 붙입니다.
   `{"column": "모델명", "match": {"keys": "plm_model", "prefix": true, "on_missing": "blank"}}`.
@@ -513,9 +517,10 @@ python sp_pipeline.py validate runs/2026-09-13-plm-models      # 이후 단계�
   슬롯에 `rare_below`를 따로 적으면 그 슬롯만 변경됩니다(기본 모델코드처럼 원래 종류가 많은 슬롯은 `0`).
 
 
-> 위 절은 StandardPlatform `pipeline/AGENTS.md`(v0.4.72)의 '표를 규칙으로 옮기기'를 옮긴 내용입니다. 변환기는
-> `vendor/sp_pipeline/sp_table.py`(같은 버전)입니다. datarelay에서는 원천 표(CSV)를 사람이 제공하지 않습니다.
-> 어댑터가 원천 API에서 수신해 `columns`의 이름으로 표를 만듭니다(`source_sample`).
+> 위 절은 StandardPlatform `pipeline/AGENTS.md`(v0.4.72)의 '표를 규칙으로 옮기기'를 옮기고, 지금 변환기
+> (`vendor/sp_pipeline/sp_table.py`, v0.4.122)에 맞춰 `date`의 표기와 `number`를 더한 내용입니다. datarelay에서는
+> 원천 표(CSV)를 사람이 제공하지 않습니다. 어댑터가 원천 API에서 수신해 `columns`의 이름으로 표를
+> 만듭니다(`source_sample`).
 
 ## approve
 

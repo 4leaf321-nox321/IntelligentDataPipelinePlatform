@@ -8,8 +8,10 @@
 
 from __future__ import annotations
 
+import difflib
 import json
 import random
+import re
 from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Any
@@ -81,6 +83,11 @@ RICH: dict[str, Any] = {
                 "kind_of": {"value": "과제"},
                 "full": {"column": "FULL"},
                 "first_owner": {"column": "OWNER2", "upper": True},
+                # 단위를 떼어 숫자로(틀의 `number`) — 바꾼 수 · 못 바꾼 값이 보고서에 남는다.
+                "weight": {
+                    "column": "WEIGHT",
+                    "number": {"unit": "kg", "accept": {"g": 0.001, "t": 1000}},
+                },
             },
         },
     ],
@@ -190,6 +197,7 @@ class World:
             "CODE": str(model * 3) if rng.random() > 0.02 else "",
             "ROLE": rng.choice(["주", "부", ""]),
             "DUE": rng.choice(["2026-03-01", "2026/03/02", "언젠가", ""]),
+            "WEIGHT": rng.choice(["12.5kg", "1,250g", "3t", "7", "4 lb", "많이", ""]),
         }
 
     def _put_random(self) -> None:
@@ -282,6 +290,26 @@ def _files(run: Path) -> dict[str, bytes]:
         for path in sorted(run.rglob("*"))
         if path.is_file() and path.name != sp.table.REPORT
     }
+
+
+def _report(run: Path) -> str:
+    """표 보고서 — 실행 폴더의 경로를 떼고, 같은 수가 나오는 차례는 줄마다 정렬한다. 동점의
+    차례(`most_common`)는 처음 센 차례라 이어 센 증분과 처음부터 센 전체가 다를 수 있다(뜻은
+    같다)."""
+    text = (run / sp.table.REPORT).read_text(encoding="utf-8").replace(str(run), "<실행>")
+
+    def tidy(line: str) -> str:
+        line = re.sub(
+            r"\(([^()]*)\)",
+            lambda m: "(" + " · ".join(sorted(m.group(1).split(" · "))) + ")",
+            line,
+        )
+        head, colon, rest = line.partition(": ")
+        if colon and line.startswith("  "):
+            rest = " · ".join(sorted(rest.split(" · ")))
+        return head + colon + rest
+
+    return "\n".join(tidy(line) for line in text.splitlines())
 
 
 def _index(work: Workdir) -> dict[str, Any]:
@@ -382,6 +410,14 @@ def _step(work: Workdir, world: World, records: list[SourceRecord], number: int)
     assert set(ours) == set(theirs), (mode, reason)
     for name in theirs:
         assert ours[name] == theirs[name], f"{name}: 증분 {mode}({reason})과 전체가 다릅니다"
+    # 표 보고서는 실행 폴더의 경로만 다르다(마지막 줄) — 그 밖은 같아야 한다(칸의 문제 · 단위를
+    # 바꾼 수 · 참조 대조).
+    mine, whole = _report(made.run), _report(twin)
+    assert mine == whole, f"보고서: 증분 {mode}({reason})과 전체가 다릅니다\n" + "\n".join(
+        difflib.unified_diff(
+            whole.splitlines(), mine.splitlines(), "전체", "증분", lineterm=""
+        )
+    )
     _same_index(_index(work), _index(Workdir(work.root / "twins", "twin")))
     _compare(work, world, run, got.touched)
     return mode

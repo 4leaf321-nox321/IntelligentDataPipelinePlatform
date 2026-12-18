@@ -120,9 +120,25 @@ def _rule(spec: dict[str, Any], types: dict[str, dict[str, Any]]) -> tuple[str, 
         parts.append("값 매핑 " + _short_map(spec["map"]))
     if spec.get("date"):
         parts.append("날짜 변환")
+    if "number" in spec:
+        parts.append(number_text(spec["number"]))
     if spec.get("match"):
         parts.append(f"대상 {spec['match'].get('keys')}의 식별자와 대조")
     return " · ".join(parts), [column] if column else []
+
+
+def number_text(rule: Any) -> str:
+    """`number` 규칙(틀의 변환기, 도구 v0.4.119) — 값의 단위를 떼어 숫자로, `accept` 의 단위면
+    배수를 곱해 `unit` 으로."""
+    rule = rule if isinstance(rule, dict) else {}
+    unit = str(rule.get("unit") or "").strip()
+    accept = [str(one) for one in (rule.get("accept") or {})]
+    text = "숫자 변환" + (f"({unit})" if unit else "")
+    if accept:
+        text += f" · {', '.join(accept)} → {unit or '단위 없음'}"
+    if "scale" in rule:
+        text += f" · {rule['scale']}배"
+    return text
 
 
 def _key_of_row(
@@ -136,7 +152,7 @@ def _key_of_row(
         return str(spec["value"])
     if "key_of" in spec:
         return _key_of_row(types[str(spec["key_of"])]["key"], row, types)
-    if "parser" in spec or "match" in spec or spec.get("date"):
+    if "parser" in spec or "match" in spec or spec.get("date") or "number" in spec:
         raise _Cannot
     text = str(row.get(str(spec.get("column") or "")) or "").strip()
     if spec.get("upper"):

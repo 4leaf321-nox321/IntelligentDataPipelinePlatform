@@ -22,7 +22,7 @@
 | `backend/relay_core/` | **엔진** — 어댑터 · 미러 · 변환 · 출력 비교. DB 도 웹도 모른다 |
 | `backend/app/` | StandardPlatform 틀(v0.4.72 포크) — 로그인 · 권한 · 감사 · 알림 · 작업 워커 · 서버 상태 |
 | `frontend/` | 화면 — React 19 · Vite · Tailwind 4 · shadcn. 첫 화면은 연결 지도(3단계) |
-| `vendor/sp_pipeline/` | SP 정제 도구(`sp_pipeline.py` · `sp_table.py`)의 **판을 고정한 사본** — 고치지 않는다 |
+| `vendor/sp_pipeline/` | SP 정제 도구(`sp_pipeline.py` · `sp_table.py` · `sp_work.py`)의 **판을 고정한 사본**(판은 `VERSION`) — 고치지 않는다 |
 | `scripts/sync_sp_pipeline.sh` | 그 사본을 SP 태그에서 다시 가져온다(`--check` 는 해시 대조) |
 | `docs/adr/` | 이 저장소의 결정 |
 | `docs/sp/` | 틀의 문서 · ADR(v0.4.72 시점) — **틀에서 온 코드 주석의 ADR 번호는 여기 것이다** |
