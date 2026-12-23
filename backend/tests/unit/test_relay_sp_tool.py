@@ -18,7 +18,7 @@ import pytest
 from relay_core import bundle, describe, sp, trace
 from relay_core.definition import Target
 from relay_core.diff import write_batches
-from relay_core.submit import SubmitError, Submitter
+from relay_core.submit import Submitter
 
 
 def _run(folder: Path, rows: list[dict[str, Any]]) -> Path:
@@ -106,8 +106,10 @@ def test_이름이_빈_행은_대상에_있는_식별자면_미리_볼_수_있�
 
     monkeypatch.setattr(sp.pipeline, "resolve_names", resolve)
     monkeypatch.setattr(sp.pipeline, "_post_bundle", post)
-    with pytest.raises(SubmitError, match="label\\(이름\\)이 빈 행 1개"):
-        _submitter().preview(run)
+    # 새 객체인데 이름이 없는 행만 거부된 것으로 돌려준다 — 보내지 않고, 대상에는 한 번 묻는다.
+    refused = _submitter().preview(run)
+    assert not refused.ok and not refused.job_id
+    assert [(one.slug, one.ident) for one in refused.refused] == [("t_model", "M2")]
     assert asked == [("t_model", ["M1", "M2"])] and not sent
     there.add("M2")  # 둘 다 대상에 있다 — 이름을 바꾸지 않는 고치기 행이다
     plan = _submitter().preview(run)

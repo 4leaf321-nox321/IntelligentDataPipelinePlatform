@@ -14,6 +14,7 @@ import { Background, BackgroundVariant, Controls, ReactFlow } from '@xyflow/reac
 import type { Edge } from '@xyflow/react'
 import '@xyflow/react/dist/style.css'
 
+import { ENDED } from '@/modules/relay/board'
 import { NODE_TYPES } from '@/modules/relay/FlowNodes'
 import type { ColumnFlowNode, RelayFlowNode } from '@/modules/relay/FlowNodes'
 import { edgeWeight } from '@/modules/relay/graph'
@@ -57,7 +58,7 @@ const EDGE_TONE: Record<Tone, string> = {
   bad: 'text-destructive',
 }
 
-const DASHED = new Set(['pending', 'draft'])
+const DASHED = new Set(['pending', 'draft', ENDED])
 
 function toFlowEdge(edge: FlowEdge, graph: RelayGraph, visible: Set<string> | null): Edge {
   const into = graph.byId.get(edge.target)
@@ -69,7 +70,7 @@ function toFlowEdge(edge: FlowEdge, graph: RelayGraph, visible: Set<string> | nu
     source: edge.source,
     target: edge.target,
     className: beyond ? 'text-muted-foreground/40' : EDGE_TONE[tone],
-    // 적용 대기 · 초안 · 그 너머는 점선 — 아직 안 간 것, 아직 안 도는 것, 이 플랫폼이 보내지 않는 것.
+    // 적용 대기 · 초안 · 사용 종료 · 그 너머는 점선 — 아직 안 간 것, 안 도는 것, 이 플랫폼이 보내지 않는 것.
     style: {
       stroke: 'currentColor',
       strokeWidth: beyond ? 1 : edgeWidth(weight),

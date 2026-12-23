@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 from collections import Counter
+from datetime import datetime
 from typing import Any
 
 from sqlalchemy.orm import Session
@@ -21,8 +22,8 @@ from app.modules.relay.schemas import (
     RelayOverview,
 )
 
-#: 사람이 확인해야 하는 상태 — 급한 차례. 정상 · 미실행 · 초안은 해당하지 않는다(화면
-#: `board.ts` 와 같다).
+#: 사람이 확인해야 하는 상태 — 급한 차례. 정상 · 미실행 · 초안 · 사용 종료는 해당하지
+#: 않는다(화면 `board.ts` 와 같다).
 ATTENTION = ("failed", "broken", "blocked", "late", "stopped", "pending")
 
 
@@ -33,6 +34,12 @@ def _reason(status: str, detail: dict[str, Any]) -> str:
     reasons: list[str] = []
     if status == "failed" and detail.get("last_error"):
         reasons.append(str(detail["last_error"]))
+    if status == "failed" and detail.get("retry"):
+        again = detail["retry"]
+        at = datetime.fromisoformat(again["at"]).astimezone()
+        reasons.append(f"자동 재시도 {again['number']}/{again['of']} 예정({at:%H:%M})")
+    elif status == "failed" and detail.get("retried"):
+        reasons.append(f"자동 재시도 {detail['retried']}회 실패")
     if detail.get("late"):
         reasons.append(str(detail["late"]))
     reasons.extend(str(one) for one in detail.get("held") or [])
@@ -44,6 +51,11 @@ def _reason(status: str, detail: dict[str, Any]) -> str:
         reasons.append("대조 실패")
     elif int(detail.get("drift") or 0):
         reasons.append(f"대상 불일치 {int(detail['drift'])}건")
+    if int(detail.get("withheld_new") or 0):
+        reasons.append(
+            f"전송 보류 {int(detail['withheld']):,}건(마지막 적용 이후 "
+            f"{int(detail['withheld_new']):,}건 증가)"
+        )
     return " · ".join(reasons)
 
 
@@ -69,9 +81,12 @@ def build(db: Session, relay_map: RelayMap | None = None) -> RelayOverview:
     counts = Counter(one.status or "never" for one in pipelines)
     attention: list[OverviewItem] = []
     for node in pipelines:
+        if node.status == "ended":
+            continue  # 앞서 남은 불일치 · 전송 보류가 있어도 다시 돌 일이 없어 풀리지 않는다
         detail = node.detail or {}
-        drift = int(detail.get("drift") or 0) or detail.get("reconcile_status") == "problem"
-        if node.status not in ATTENTION and not drift:
+        drift = bool(detail.get("drift")) or detail.get("reconcile_status") == "problem"
+        grown = int(detail.get("withheld_new") or 0)
+        if node.status not in ATTENTION and not drift and not grown:
             continue
         endpoints = [one for one in into.get(node.id, []) if one in by_id]
         systems = sorted(
@@ -85,6 +100,8 @@ def build(db: Session, relay_map: RelayMap | None = None) -> RelayOverview:
                 system=", ".join(systems),
                 target=", ".join(labels(out.get(node.id, []), "target")),
                 reason=_reason(node.status, detail),
+                drift=drift,
+                withheld_new=grown,
                 link=node.link,
                 last_job_at=detail.get("last_job_at"),
             )
@@ -103,7 +120,7 @@ def build(db: Session, relay_map: RelayMap | None = None) -> RelayOverview:
     ]
     return RelayOverview(
         generated_at=found.generated_at,
-        total=len(pipelines),
+        total=len(pipelines) - counts["ended"],
         counts=dict(counts),
         labels={status: services.STATUS_LABEL.get(status, status) for status in counts},
         attention=sorted(attention, key=_urgency),

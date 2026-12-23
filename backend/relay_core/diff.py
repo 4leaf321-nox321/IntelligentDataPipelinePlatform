@@ -10,18 +10,30 @@
 
 무덤은 `source` 가 붙은 묶음에만 있다(SP 연동 지침서 §6.4) — 그래서 `source` 를 꼭 받는다.
 받는 쪽은 지우지 않고 사용 중지 · 끊기로 받는다.
+
+**「원천이 비운 칸」 과 「변환이 못 읽은 칸」 은 출력에서 같은 빈 칸이다.** 변환이 못 읽은 것을
+적어 주면(`unread.Unread`) 그 칸 · 그 탓에 사라져 보이는 객체 · 선은 지우지 않고 대상의 것을
+둔다(전송 보류). 둔 것이 있으면 적용한 뒤의 기준은 그것을 얹은 출력이다(`relay_core.kept`).
+
+**객체의 빈 칸을 SP 가 읽는 법**(v0.4.17 부터 같다): 줄에 **칸이 없거나** 빈 글자(`""`)면
+「안 보냄」 — 대상의 값이 남는다. `null` 과 `\\null` 은 「비움」 이다. 변환의 출력은 빈 칸을
+`null` 로 적으므로 그대로 실으면 비운다 — 원천이 비운 칸이면 맞고, 못 읽은 칸은 칸째 빼야 한다.
+이름(`label`)과 관계의 속성은 다르다: `null` 도 「안 보냄」 이다.
 """
 
 from __future__ import annotations
 
 import json
 import shutil
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from relay_core import sp, spill
+from relay_core.kept import Kept, Tally
+from relay_core.kept import write as write_kept
+from relay_core.unread import Unread, recall
 
 #: 선의 정체 — 세 끝과 유효 기간(SP ADR 0039: 기간까지가 선의 정체다).
 _EDGE_KEYS = ("src", "relation", "dst", "valid_from", "valid_to")
@@ -44,6 +56,11 @@ class Delta:
     run: Path
     objects: dict[str, Counts] = field(default_factory=dict)
     relations: dict[str, Counts] = field(default_factory=dict)
+    kept: Tally = field(default_factory=Tally)
+    """변환하지 못해 대상의 것을 그대로 둔 수(전송 보류)."""
+    baseline: Path | None = None
+    """적용되면 기준이 될 출력 — 보낼 것과 그대로 둔 것이 함께 있을 때만(`kept.write`). 없으면
+    이번 출력이 그대로 기준이 된다."""
 
     @property
     def empty(self) -> bool:
@@ -52,7 +69,7 @@ class Delta:
         return not any(one.sends for one in (*self.objects.values(), *self.relations.values()))
 
 
-#: SP 의 「지우기」 표기 — 빈 값(`null` · `""`)은 「안 보냄」 이라 옛 값이 남는다(지침서 §7).
+#: SP 의 「비움」 표기 — 기준에 값이 있던 칸을 원천이 비웠다고 **분명히** 적는다.
 CLEAR = "\\null"
 
 #: 기준에 없는 객체의 줄에 싣는 상태. 대상에는 같은 식별자의 객체가 **사용 중지로** 남아
@@ -68,8 +85,7 @@ def _empty(value: Any) -> bool:
 
 
 def _clean(row: dict[str, Any]) -> dict[str, Any]:
-    """견줄 모양 — `_` 칸(출처 · 메모)과 **빈 값**은 뺀다. SP 에서 빈 값은 「안 보냄」 이라, 새
-    칸이
+    """견줄 모양 — `_` 칸(출처 · 메모)과 **빈 값**은 뺀다. 레시피에 칸을 새로 더한 날 그 칸이
     비어 있는 것은 바뀐 것이 아니다."""
     return {
         key: value
@@ -78,13 +94,23 @@ def _clean(row: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _with_clears(row: dict[str, Any], before: dict[str, Any]) -> dict[str, Any]:
-    """**원천에서 비워진 칸은 `\\null` 로** — 안 그러면 SP 는 「안 보냄」 으로 읽고 옛 값을
-    그대로
-    둔다(원천에서 지운 값이 대상에 영영 남는다)."""
-    out = dict(row)
+def _without(row: dict[str, Any], names: Iterable[str]) -> dict[str, Any]:
+    left = set(names)
+    return {name: value for name, value in row.items() if name not in left} if left else row
+
+
+def _with_clears(
+    row: dict[str, Any], before: Iterable[str], stay: Mapping[str, Any]
+) -> dict[str, Any]:
+    """**원천에서 비워진 칸은 `\\null` 로** — `before` 는 값이 있던 칸들이다. 변환하지 못한
+    칸(`stay`)은 칸째 뺀다(「안 보냄」 — 대상의 값이 남는다). 이름(`label`)만은 기준의 값을
+    싣는다: 이름이 빈 행은 새 객체로 넣을 수 없는 행이라, 틀의 검사가 식별자마다 대상에
+    묻는다."""
+    out = _without(row, (name for name in stay if name != "label"))
+    if "label" in stay:
+        out = {**out, "label": stay["label"]}
     for key in before:
-        if key in ("key", "label") or _empty(before[key]):
+        if key in ("key", "label") or key in stay:
             continue
         if _empty(out.get(key)):
             out[key] = CLEAR
@@ -106,6 +132,11 @@ def _workspace_of(batches: Iterable[Any]) -> dict[str, str | None]:
 
 def _edge_id(row: dict[str, Any]) -> tuple[Any, ...]:
     return tuple(row.get(key) for key in _EDGE_KEYS)
+
+
+def grave_edge(grave: Mapping[str, Any]) -> tuple[Any, ...]:
+    """관계 무덤의 정체 — `_edge_id` 와 같은 차례(기간이 없으면 None)."""
+    return tuple(grave.get(key) for key in _EDGE_KEYS)
 
 
 def write_batches(
@@ -187,6 +218,13 @@ class Compared:
     sent: spill.Spill
     graves: list[tuple[str, Any]]
     workspaces: dict[str, Any]
+    kept: Kept | None = None
+    """대상에 그대로 둔 것 — 변환이 못 읽은 것이 있을 때만."""
+
+    def drop(self) -> None:
+        self.sent.drop()
+        if self.kept is not None:
+            self.kept.drop()
 
 
 def _compare(
@@ -196,6 +234,8 @@ def _compare(
     folder: Path,
     count: int,
     problems: list[str],
+    unread: Unread | None,
+    was: Unread | None,
 ) -> Compared:
     """한 갈래(객체 · 선)의 두 출력을 처음부터 끝까지 읽어 견준다(`compare_rows`)."""
     slugs: set[str] = set()
@@ -221,7 +261,9 @@ def _compare(
                     yield slug, index, row
                     index += 1
 
-    return compare_rows(kind, old_rows(), new_rows(), folder, count, slugs, workspaces)
+    return compare_rows(
+        kind, old_rows(), new_rows(), folder, count, slugs, workspaces, unread, was
+    )
 
 
 def compare_rows(
@@ -232,11 +274,15 @@ def compare_rows(
     count: int,
     slugs: set[str],
     workspaces: dict[str, Any],
+    unread: Unread | None = None,
+    was: Unread | None = None,
 ) -> Compared:
     """옛 줄 `(타입, 줄)` 과 새 줄 `(타입, 이번 출력의 차례, 줄)` 을 바구니마다 견준다 — 같은
     정체(타입 · 식별자 · 선의 세 끝)는 늘 한 바구니다. 보낼 줄은 바구니 안에서 (타입, 차례)로
     세워 둔다(`spill.merged` 가 잇는다). 출력 전체를 견줄 때도, 증분 계획이 건드린 것만 견줄
-    때도 이것이다. `slugs` 는 줄을 다 읽은 뒤에 쓴다(읽으며 채워도 된다)."""
+    때도 이것이다. `slugs` 는 줄을 다 읽은 뒤에 쓴다(읽으며 채워도 된다). `unread` 는 변환이 못
+    읽은 것 — 그 칸 · 그 탓에 사라져 보이는 줄은 바뀐 것으로 치지 않고 따로 적는다(`kept`).
+    `was` 는 **기준을 만든 실행**이 못 읽은 것이다(`Unread.emptied`)."""
     ident = _ident_of(kind)
     objects = kind == sp.pipeline.OBJECTS_DIR
     olds = spill.Spill(folder / f"{kind}-old", count)
@@ -254,6 +300,7 @@ def compare_rows(
 
     counts = {slug: Counts() for slug in sorted(slugs)}
     sent = spill.Spill(folder / f"{kind}-sent", count)
+    kept = Kept.open(folder, kind, count) if unread else None
     graves: list[tuple[str, Any]] = []
     for bucket in range(count):
         old: dict[tuple[str, Any], dict[str, Any]] = {}
@@ -268,17 +315,30 @@ def compare_rows(
             else:
                 hit[1] = row  # 같은 정체가 두 번이면 뒤의 줄 · 앞의 자리(틀의 딕셔너리와 같다)
         out: list[list[Any]] = []
+        stays: list[list[Any]] = []
         for key, (at, row) in fresh.items():
             tally = counts[key[0]]
             before = old.get(key)
+            stay: dict[str, Any] = {}
+            omit: list[str] = []
+            emptied: list[str] = []
+            if objects and unread and kept is not None:
+                omit = unread.omit(key[0], key[1], row)
+                stay = unread.keep(key[0], key[1], row, before) if before is not None else {}
+                if stay:
+                    stays.append([key[0], at, key[1], stay])
+                    kept.fields.update((key[0], name) for name in stay)
+            if objects and was and before is not None:
+                emptied = was.emptied(key[0], key[1], row, before, unread)
             if before is None:
                 tally.created += 1
+                row = _without(row, omit)
                 if objects and "status" not in row:
                     row = {**row, **REVIVE}
-            elif _clean(row) != before:
+            elif emptied or {**_clean(row), **stay} != before:
                 tally.changed += 1
                 if objects:
-                    row = _with_clears(row, before)
+                    row = _with_clears(_without(row, omit), [*before, *emptied], stay)
             else:
                 tally.unchanged += 1
                 continue
@@ -286,9 +346,27 @@ def compare_rows(
         out.sort(key=lambda item: (item[0], item[1]))
         for item in out:
             sent.put(bucket, item)
-        graves.extend(key for key in old if key not in fresh)
-        del old, fresh, out
+        stays.sort(key=lambda item: (item[0], item[1]))
+        absent: list[list[Any]] = []
+        for key in old:
+            if key in fresh:
+                continue
+            if kept is None or not _stays(unread, key, objects):
+                graves.append(key)
+                continue
+            rank = key[1] if objects else json.dumps(key[1], ensure_ascii=False)
+            absent.append([key[0], rank, old[key]])
+            kept.gone[key[0] if objects else str(key[1][1])] += 1
+        absent.sort(key=lambda item: (item[0], item[1]))
+        if kept is not None:
+            for item in stays:
+                kept.cells.put(bucket, item)
+            for item in absent:
+                kept.rows.put(bucket, item)
+        del old, fresh, out, stays, absent
     sent.close()
+    if kept is not None:
+        kept.close()
     olds.drop()
     news.drop()
     for slug, _one in graves:
@@ -297,7 +375,43 @@ def compare_rows(
         graves.sort()
     else:
         graves.sort(key=lambda key: (key[0], repr(key[1])))
-    return Compared(counts, sent, graves, workspaces)
+    return Compared(counts, sent, graves, workspaces, kept)
+
+
+def _stays(unread: Unread | None, key: tuple[str, Any], objects: bool) -> bool:
+    """이번 출력에 없는 객체 · 선을 대상에 두나 — 못 읽은 행의 것일 수 있다."""
+    if not unread:
+        return False
+    return unread.keeps_object(key[0]) if objects else unread.keeps_link(key[0], key[1])
+
+
+def settle(
+    current: Path,
+    objects: Compared,
+    edges: Compared,
+    unread: Unread | None,
+    was: Unread | None,
+    into: Path | None,
+) -> tuple[Tally, Path | None]:
+    """그대로 둔 것의 수와, 적용되면 기준이 될 출력(보낼 것과 둔 것이 함께 있을 때만 `into` 에
+    짓는다). 전체 비교와 증분 비교가 같이 쓴다."""
+    cells, links = objects.kept, edges.kept
+    if unread is None or cells is None or links is None or not (cells or links):
+        return Tally(), None
+    tally = Tally(dict(cells.fields), dict(cells.gone), dict(links.gone))
+    sends = any(one.sends for one in (*objects.counts.values(), *edges.counts.values()))
+    if into is None or not sends:
+        return tally, None
+    write_kept(
+        current,
+        into,
+        cells,
+        links,
+        workspaces=objects.workspaces,
+        unread=unread,
+        was=was or Unread({}),
+    )
+    return tally, into
 
 
 def write_sorted(
@@ -348,6 +462,8 @@ def delta(
     options: dict[str, str] | None = None,
     bucket_rows: int = spill.BUCKET_ROWS,
     scratch: Path | None = None,
+    unread: Unread | None = None,
+    baseline: Path | None = None,
 ) -> Delta:
     """`out`(없어야 한다)에 바뀐 것만 담은 실행 폴더를 만든다. `previous` 가 없으면 첫 적재 —
     전부 보낸다(무덤 없음).
@@ -356,6 +472,10 @@ def delta(
     대상 SP 가 **사람이 화면에서 고친 칸**을 덮지 않고 계획의 줄에 적는다. 운영 Datahub 에
     처음 붙을 때 그 목록을 읽고, PLM 값으로 덮기로 정했으면 그 한 번만 `overwrite` 로 다시
     미리 본다.
+
+    `unread` 는 변환이 못 읽은 것 — 그 칸은 지우지 않고 대상의 값을 둔다. 둔 것이 있으면
+    적용한 뒤의 기준을 `baseline` 에 짓는다(`Delta.baseline`). 기준을 만든 실행이 못 읽은
+    것은 기준 폴더에서 읽는다(`unread.recall`).
 
     **두 출력을 메모리에 들지 않는다** — 정체(타입 · 식별자 · 선의 세 끝)의 해시로 바구니에
     나눠 바구니마다 견주고(`bucket_rows` 줄씩), 보낼 줄은 이번 출력의 차례로 다시 잇는다.
@@ -371,6 +491,8 @@ def delta(
     manifest_now, problems = head(current)
     if problems:
         raise ValueError(f"이번 실행의 출력을 읽을 수 없습니다: {problems}")
+    # 지금 무엇을 못 읽었는지 모르면(`None`) 「이제 비웠다」 도 말할 수 없다.
+    was = recall(previous) if unread is not None else None
     count = spill.count_for(
         max(_files(previous), _files(current)) * int(sp.pipeline.MAX_ROWS), bucket_rows
     )
@@ -378,7 +500,9 @@ def delta(
     compared: list[Compared] = []
     try:
         for kind in (sp.pipeline.OBJECTS_DIR, sp.pipeline.RELATIONS_DIR):
-            compared.append(_compare(kind, previous, current, folder, count, problems))
+            compared.append(
+                _compare(kind, previous, current, folder, count, problems, unread, was)
+            )
             if problems:
                 raise ValueError(f"이번 실행의 출력을 읽을 수 없습니다: {problems}")
         objects, edges = compared
@@ -395,9 +519,10 @@ def delta(
             spill.merged(edges.sent, key=lambda item: (item[0], item[1])),
             {},
         )
+        kept, standing = settle(current, objects, edges, unread, was, baseline)
     finally:
         for one in compared:
-            one.sent.drop()
+            one.drop()
         shutil.rmtree(folder, ignore_errors=True)
 
     finish(
@@ -411,7 +536,7 @@ def delta(
         graves_objects=objects.graves,
         graves_edges=edges.graves,
     )
-    return Delta(run=out, objects=objects.counts, relations=edges.counts)
+    return Delta(out, objects.counts, edges.counts, kept, standing)
 
 
 def finish(

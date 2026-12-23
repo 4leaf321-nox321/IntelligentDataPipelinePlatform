@@ -16,6 +16,7 @@ import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy.orm import Session
 
+from app.config import get_settings
 from tests.api.conftest import Signed, work_until
 
 #: 아무도 안 듣는 자리 — 연결이 바로 거절된다(지도 · 실행이 「못 닿음」 을 그리는지 본다).
@@ -85,6 +86,31 @@ def test_지도는_정의에서_원천_API_파이프라인_대상_타입을_잇�
         target["id"],
         kinds["type"][0]["id"],
     ) in pairs
+
+
+def test_상태_파일이_깨진_파이프라인_하나가_지도와_요약을_막지_않는다(
+    client: TestClient, admin: Signed, registry: Path
+) -> None:
+    """지도 · 일일 요약은 파이프라인을 모두 훑는다 — 하나의 깨진 파일이 예외를 내면 아무것도 안
+    보이고, 아침 요약도 오지 않는다. 깨진 것은 정의 오류로 서고 할 일을 말한다."""
+    bad, good = _slug(), _slug()
+    _definition(registry, bad)
+    _definition(registry, good)
+    folder = get_settings().relay_work_dir / bad
+    folder.mkdir(parents=True, exist_ok=True)
+    for name in ("state.json", "withheld.json", "reconcile.json"):
+        (folder / name).write_text('{"watermark": "2026-', encoding="utf-8")
+
+    nodes = client.get("/api/relay/map", headers=admin.headers).json()["nodes"]
+    status = {one["label"]: one for one in nodes if one["kind"] == "pipeline"}
+    assert status[good]["status"] == "never"
+    assert status[bad]["status"] == "broken"
+    (why,) = status[bad]["detail"]["problems"]
+    assert "상태 파일을 읽을 수 없습니다" in why and "백업에서" in why
+    summary = client.get("/api/relay/overview", headers=admin.headers).json()
+    assert [one["slug"] for one in summary["attention"]] == [bad]
+    detail = client.get(f"/api/relay/pipelines/{bad}", headers=admin.headers)
+    assert detail.status_code == 200 and detail.json()["problems"] == [why]
 
 
 def test_깨진_정의도_지도에_선다(client: TestClient, member: Signed, registry: Path) -> None:

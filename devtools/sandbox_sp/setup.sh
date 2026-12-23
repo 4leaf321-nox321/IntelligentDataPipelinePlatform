@@ -6,7 +6,7 @@ mkdir -p "$SANDBOX_WORK"
 if [[ ! -f "$SANDBOX_WORK/admin.json" ]]; then
     password="$(python3 -c 'import secrets; print(secrets.token_urlsafe(18))')"
     (cd "$SP_REPO/backend" && .venv/bin/python scripts/seed_install.py \
-        --email admin@jvhubtest.local --name "relay 시험 관리자" --password "$password" | grep -v "비밀번호")
+        --email admin@jvhubtest.local --name "relay 시험 관리자" --password="$password" | grep -v "비밀번호")
     printf '{"email": "admin@jvhubtest.local", "password": "%s"}' "$password" > "$SANDBOX_WORK/admin.json"
     chmod 600 "$SANDBOX_WORK/admin.json"
 fi

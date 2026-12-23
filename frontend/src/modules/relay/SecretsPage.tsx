@@ -5,7 +5,11 @@
  * 「무엇이 비었나」 를 보고(`secrets_status`) 사람에게 여기서 넣어 달라고 한다 — 값은 대화로
  * 받지 않는다. 넣은 값은 다시 보이지 않는다(서버가 값을 내주지 않는다).
  *
- * `?name=` 으로 오면 그 비밀의 입력 창을 바로 연다 — AI 가 건네는 링크가 그 자리를 가리킨다.
+ * `?name=` 으로 오면 그 비밀의 입력 창을 바로 연다 — AI 가 건네는 링크 · 만료 알림의 링크가 그
+ * 자리를 가리킨다.
+ *
+ * **만료를 미리 보인다** — 대상 토큰은 서버가 대상 SP 에 묻고, 원천이 준 API 키처럼 값만 보고는 알
+ * 수 없는 것은 사람이 만료일을 적는다(선택). 값을 다시 볼 수 없으므로 만료일만 따로 고칠 수 있다.
  */
 
 import { useMemo, useState } from 'react'
@@ -41,7 +45,36 @@ import {
   TableRow,
 } from '@/shared/components/ui/table'
 import { useResource } from '@/shared/hooks/useResource'
-import { shownDateTime } from '@/shared/lib/datetime'
+import { shownDate, shownDateTime } from '@/shared/lib/datetime'
+
+/** 만료를 어디서 알았나 — 사람이 적은 것이 아니면 화면에서 고치지 않는다. */
+const BASIS: Record<string, string> = {
+  target: '대상 SP에서 확인',
+  jwt: '토큰 값에서 확인',
+  cert: '인증서에서 확인',
+  entered: '직접 입력',
+}
+
+function Expiry({ secret }: { secret: SecretOut }) {
+  const { expires_basis: basis, expires_stage: stage, days_left: left } = secret
+  if (!basis) return <span className="text-muted-foreground">—</span>
+  // 사람이 적은 날은 적은 그대로 — 서버는 그날 자정까지로 바꿔 센다.
+  const day = basis === 'entered' ? secret.expires_on : secret.expires_at
+  return (
+    <div className="space-y-0.5">
+      {stage && <StatusBadge kind="relay_expiry" value={stage} />}
+      {day ? (
+        <p className="text-sm">
+          {shownDate(day)}
+          {stage === 'soon' && left != null && (left > 0 ? ` (${left}일 남음)` : ' (오늘)')}
+        </p>
+      ) : (
+        !stage && <p className="text-sm">만료 없음</p>
+      )}
+      <p className="text-muted-foreground text-xs">{BASIS[basis] ?? basis}</p>
+    </div>
+  )
+}
 
 /** 「요청됨(정의 전)」 — 아직 정의가 없어 상세로 갈 곳이 없다. */
 const BEFORE_DEFINITION = '요청됨(정의 전)'
@@ -56,12 +89,26 @@ function SecretDialog({
   onSaved: () => void
 }) {
   const [value, setValue] = useState('')
+  /** 사람이 만진 만료일 — 만지지 않았으면 null. */
+  const [day, setDay] = useState<string | null>(null)
   const [error, setError] = useState<ApiError | Error | null>(null)
   const [busy, setBusy] = useState(false)
 
-  function close() {
+  const kept = secret?.expires_on ?? ''
+  // **새 값에는 옛 만료일을 물려주지 않는다** — 물려주면 방금 바꾼 토큰이 곧 만료된다고 알린다.
+  const shownDay = day ?? (value ? '' : kept)
+  const onlyDay = secret !== null && secret.status !== 'missing' && !value
+  const automatic =
+    secret?.expires_basis === 'target' || secret?.expires_basis === 'jwt' ? secret : null
+
+  function reset() {
     setValue('')
+    setDay(null)
     setError(null)
+  }
+
+  function close() {
+    reset()
     onClose()
   }
 
@@ -71,8 +118,11 @@ function SecretDialog({
     setBusy(true)
     setError(null)
     try {
-      await relayApi.putSecret(secret.name, value)
-      setValue('')
+      await relayApi.putSecret(secret.name, {
+        ...(value ? { value } : {}),
+        expires_on: shownDay || null,
+      })
+      reset()
       onSaved()
     } catch (caught) {
       setError(caught instanceof Error ? caught : new Error('알 수 없는 오류'))
@@ -114,15 +164,36 @@ function SecretDialog({
               onChange={(event) => setValue(event.target.value)}
               autoComplete="off"
               spellCheck={false}
-              required
+              required={secret?.status === 'missing'}
             />
           </div>
+          {automatic && !value ? (
+            <p className="text-muted-foreground text-sm">
+              만료일: {automatic.expires_at ? shownDate(automatic.expires_at) : '만료 없음'} (
+              {BASIS[automatic.expires_basis ?? '']})
+            </p>
+          ) : (
+            <div className="space-y-2">
+              <Label htmlFor="secret-expiry">만료일(선택)</Label>
+              <Input
+                id="secret-expiry"
+                type="date"
+                className="w-44"
+                value={shownDay}
+                onChange={(event) => setDay(event.target.value)}
+              />
+              <p className="text-muted-foreground text-xs">
+                입력하면 만료 전에 알림을 보냅니다. 대상 SP의 토큰과 JWT는 자동으로 확인하므로 입력하지
+                않아도 됩니다.{onlyDay ? ' 값을 비워 두면 만료일만 저장합니다.' : ''}
+              </p>
+            </div>
+          )}
           <ErrorNotice error={error} />
           <DialogFooter>
             <Button type="button" variant="outline" onClick={close} disabled={busy}>
               취소
             </Button>
-            <Button type="submit" disabled={busy || !value}>
+            <Button type="submit" disabled={busy || (!value && !(onlyDay && shownDay !== kept))}>
               {busy ? '저장 중…' : '저장'}
             </Button>
           </DialogFooter>
@@ -144,10 +215,12 @@ export default function SecretsPage() {
   // 링크(`?name=`)가 가리킨 비밀은 창을 바로 연다 — 닫으면 주소에서도 뺀다.
   const open = editing ?? (admin ? asked : null)
   const current = useMemo(
-    () => list.data?.find((one) => one.name === open && !one.forbidden) ?? null,
+    () =>
+      list.data?.find((one) => one.name === open && !one.forbidden && one.kind !== 'cert') ?? null,
     [list.data, open],
   )
   const missing = list.data?.filter((one) => one.status === 'missing') ?? []
+  const expiring = list.data?.filter((one) => one.expires_stage) ?? []
 
   function closeDialog() {
     setEditing(null)
@@ -170,6 +243,12 @@ export default function SecretsPage() {
           미입력 인증 정보 {missing.length}개. 이 인증 정보를 사용하는 원천과 대상에 연결할 수 없습니다.
         </p>
       )}
+      {expiring.length > 0 && (
+        <p className="text-sm text-amber-700 dark:text-amber-400" data-testid="secrets-expiring">
+          만료되었거나 곧 만료되는 인증 정보 {expiring.length}개. 만료된 후에는 이 인증 정보를 사용하는 실행과
+          적용이 실패합니다.
+        </p>
+      )}
       {list.data && list.data.length === 0 && (
         <EmptyState
           title="사용 중인 인증 정보 없음"
@@ -182,6 +261,7 @@ export default function SecretsPage() {
             <TableRow>
               <TableHead>이름</TableHead>
               <TableHead>상태</TableHead>
+              <TableHead>만료</TableHead>
               <TableHead>사용처</TableHead>
               <TableHead>마지막 입력</TableHead>
               {admin && <TableHead className="text-right">동작</TableHead>}
@@ -206,6 +286,9 @@ export default function SecretsPage() {
                 </TableCell>
                 <TableCell className="align-top">
                   <StatusBadge kind="relay_secret" value={secret.status} />
+                </TableCell>
+                <TableCell className="align-top whitespace-nowrap">
+                  <Expiry secret={secret} />
                 </TableCell>
                 <TableCell className="align-top text-sm">
                   <ul className="space-y-0.5">
@@ -241,7 +324,7 @@ export default function SecretsPage() {
                 </TableCell>
                 {admin && (
                   <TableCell className="space-x-1 text-right align-top whitespace-nowrap">
-                    {!secret.forbidden && (
+                    {!secret.forbidden && secret.kind !== 'cert' && (
                       <Button
                         size="sm"
                         variant={secret.status === 'missing' ? 'default' : 'outline'}

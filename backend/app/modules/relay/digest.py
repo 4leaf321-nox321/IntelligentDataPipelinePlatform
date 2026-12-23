@@ -15,16 +15,14 @@
 
 from __future__ import annotations
 
-import json
 from datetime import datetime, timedelta
-from pathlib import Path
 
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from app.config import get_settings
 from app.modules.notifications import services as notifications
-from app.modules.relay import overview, webhook
+from app.modules.relay import overview, shared, webhook
 from app.modules.relay.schemas import RelayOverview
 
 FILE = "relay-digest.json"
@@ -36,19 +34,10 @@ BODY_MAX = 500
 LINK = "/relay/pipelines"
 
 
-def _file() -> Path:
-    return get_settings().relay_work_dir.parent / FILE
-
-
 def _last() -> datetime | None:
-    file = _file()
-    if not file.is_file():
-        return None
     try:
-        return datetime.fromisoformat(
-            str(json.loads(file.read_text(encoding="utf-8"))["sent_at"])
-        )
-    except (OSError, ValueError, KeyError, TypeError):
+        return datetime.fromisoformat(str(shared.read(FILE)["sent_at"]))
+    except (ValueError, KeyError):
         return None
 
 
@@ -74,10 +63,15 @@ def message(summary: RelayOverview) -> tuple[str, str]:
     total = len(summary.attention)
     title = f"중계 일일 요약 — 확인 필요 {total}건"
     order = [status for status in overview.ATTENTION if summary.counts.get(status)]
-    line = " · ".join(f"{summary.labels.get(one, one)} {summary.counts[one]}" for one in order)
-    drift_only = sum(1 for one in summary.attention if one.status not in overview.ATTENTION)
-    if drift_only:
-        line = " · ".join(part for part in (line, f"대상 불일치 {drift_only}") if part)
+    parts = [f"{summary.labels.get(one, one)} {summary.counts[one]}" for one in order]
+    # 상태는 정상인데 확인할 것이 있는 것 — 대상 불일치, 아니면 전송 보류가 늘었다.
+    fine = [one for one in summary.attention if one.status not in overview.ATTENTION]
+    drifted = sum(1 for one in fine if one.drift)
+    if drifted:
+        parts.append(f"대상 불일치 {drifted}")
+    if len(fine) > drifted:
+        parts.append(f"전송 보류 증가 {len(fine) - drifted}")
+    line = " · ".join(parts)
     rows = [
         f"- {one.slug}: {one.status_label}" + (f" ({one.reason})" if one.reason else "")
         for one in summary.attention[:LISTED]
@@ -99,6 +93,9 @@ def send_if_due(db: Session, now: datetime | None = None) -> int | None:
         return None
     if not is_due(moment, _last(), at):  # 잠금을 기다리는 동안 다른 서버가 보냈다
         return None
+    if shared.unwritable():
+        # 보낸 때를 적을 수 없으면 5분마다 또 보낸다 — 쓸 수 있게 된 뒤의 첫 차례에 보낸다.
+        return None
     summary = overview.build(db)
     if summary.attention:
         title, body = message(summary)
@@ -106,7 +103,5 @@ def send_if_due(db: Session, now: datetime | None = None) -> int | None:
             db, kind=notifications.RELAY_DIGEST, title=title, body=body, link=LINK
         )
         webhook.send(kind=notifications.RELAY_DIGEST, title=title, body=body, link=LINK)
-    file = _file()
-    file.parent.mkdir(parents=True, exist_ok=True)
-    file.write_text(json.dumps({"sent_at": moment.isoformat()}), encoding="utf-8")
+    shared.write(FILE, {"sent_at": moment.isoformat()})
     return len(summary.attention)

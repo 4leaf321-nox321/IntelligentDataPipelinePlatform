@@ -9,7 +9,7 @@ import userEvent from '@testing-library/user-event'
 import { MemoryRouter } from 'react-router-dom'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
-import { sampleMap, withDraft, withManyTypes } from '@/modules/relay/fixtures'
+import { sampleMap, withDraft, withEnded, withManyTypes } from '@/modules/relay/fixtures'
 
 const relayApi = vi.hoisted(() => ({ map: vi.fn(), putConsumerName: vi.fn() }))
 vi.mock('@/modules/relay/api', async (importOriginal) => ({
@@ -76,6 +76,36 @@ describe('연결 지도', () => {
     expect(screen.getByText('초안(미사용, 정의 버전을 사용하기 전에는 실행되지 않음)')).toBeInTheDocument()
   })
 
+  it('사용을 종료한 파이프라인은 숨기고 몇 개인지 말한다 — 누르면 그것만 점선으로', async () => {
+    relayApi.map.mockResolvedValue(withEnded(sampleMap()))
+    await mount()
+    await screen.findByText('plm-tasks')
+    const flow = () => within(document.querySelector<HTMLElement>('.react-flow')!)
+    expect(flow().queryByText('plm-tasks-old')).not.toBeInTheDocument()
+    expect(screen.getByText(/파이프라인 3 ·|파이프라인 3$/)).toBeInTheDocument()
+    expect(screen.getByText(/상태 필터에서 '사용 종료'를 선택할 때만 표시/)).toBeInTheDocument()
+
+    await userEvent.click(screen.getByRole('button', { name: '사용 종료 1개 숨김' }))
+    const card = (await flow().findByText('plm-tasks-old')).closest('[data-testid="relay-node-pipeline"]')!
+    expect(card).toHaveClass('border-dashed')
+    expect(flow().queryByText('plm-tasks')).not.toBeInTheDocument()
+    expect(screen.getByLabelText('상태')).toHaveValue('ended')
+    expect(screen.queryByRole('button', { name: /숨김/ })).not.toBeInTheDocument()
+  })
+
+  it('모두 사용을 종료했으면 빈 그림 대신 그렇다고 말한다', async () => {
+    const map = sampleMap()
+    relayApi.map.mockResolvedValue({
+      ...map,
+      nodes: map.nodes.map((one) =>
+        one.kind === 'pipeline' ? { ...one, status: 'ended', status_label: '사용 종료' } : one,
+      ),
+    })
+    await mount()
+    expect(await screen.findByText('사용 중인 파이프라인 없음')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '사용 종료 3개 숨김' })).toBeInTheDocument()
+  })
+
   it('마지막 대조에서 어긋난 파이프라인은 「어긋남 N건」 — 대조 시각은 풍선 도움말에, 범례도 말한다', async () => {
     relayApi.map.mockResolvedValue(sampleMap())
     await mount()
@@ -93,6 +123,27 @@ describe('연결 지도', () => {
     const models = flow.getByText('plm-models').closest<HTMLElement>('[data-testid="relay-node-pipeline"]')!
     expect(models.getAttribute('title')).not.toMatch(/대조/)
     expect(screen.getByText(/N건 = 마지막 대조에서 대상 SP와 기준 출력이 다른 객체 · 관계 수/)).toBeInTheDocument()
+  })
+
+  it('전송 보류는 마지막 적용 이후 늘었을 때만 지도에 — 어긋남이 있으면 그것이 자리를 쓴다', async () => {
+    const map = sampleMap()
+    for (const node of map.nodes) {
+      if (node.label === 'plm-tasks') node.detail = { ...node.detail, withheld: 9, withheld_new: 9 }
+      if (node.label === 'plm-models') node.detail = { ...node.detail, withheld: 40, withheld_new: 37 }
+      if (node.label === 'mes-lots') node.detail = { ...node.detail, withheld: 5, withheld_new: 0 }
+    }
+    relayApi.map.mockResolvedValue(map)
+    await mount()
+    await screen.findByText('plm-tasks')
+    const flow = within(document.querySelector<HTMLElement>('.react-flow')!)
+    const card = (name: string) =>
+      flow.getByText(name).closest<HTMLElement>('[data-testid="relay-node-pipeline"]')!
+    expect(flow.getAllByTestId('relay-withheld')).toHaveLength(1)
+    expect(within(card('plm-models')).getByTestId('relay-withheld')).toHaveTextContent('전송 보류40건')
+    // 자리를 못 받은 것도 풍선 도움말은 말한다.
+    expect(within(card('plm-tasks')).getByTestId('relay-drift')).toBeInTheDocument()
+    expect(card('plm-tasks').getAttribute('title')).toContain('전송 보류 9건(마지막 적용 이후 9건 증가)')
+    expect(card('mes-lots').getAttribute('title')).toContain('전송 보류 5건')
   })
 
   it('원천으로 거르면 다른 원천의 길이 사라진다', async () => {

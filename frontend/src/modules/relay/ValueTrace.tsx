@@ -7,6 +7,9 @@
  * 맞는데 대상이 다르면 대상에서 바뀐 것이고(보정 계획), 규칙이 원천 값을 대상과 다른 모양으로 만들면
  * 레시피 탓이다. 대조 절의 식별자를 클릭하면 여기로 와서 바로 조회한다(`request`).
  *
+ * 기준 값이 지금 원천의 것이 아닐 수 있다 — 변환하지 못해 보내지 않고 대상의 값을 둔 속성은 그 사유를 값 아래에
+ * 적는다(`kept`, 전송 보류).
+ *
  * 서버가 읽기만 한다(`GET …/trace`). 기준 실행의 원천 표 · 레시피 사본이 없으면 지금 미러 · 지금
  * 레시피로 찾고 그렇다고 말한다 — 그 말을 그대로 보인다(`problems`).
  */
@@ -142,7 +145,15 @@ function Result({ trace }: { trace: Trace }) {
                   <span className="text-destructive ml-1 font-sans text-xs">값 불일치</span>
                 )}
               </TableCell>
-              <TableCell className="whitespace-normal">{shown(field.value)}</TableCell>
+              <TableCell className="whitespace-normal">
+                {shown(field.value)}
+                {field.kept && (
+                  <p className="text-xs text-amber-700 dark:text-amber-400">
+                    {field.name === 'key' ? '객체 전체 전송 보류' : '전송 보류'}: {field.kept}. 대상의
+                    기존 값을 유지합니다.
+                  </p>
+                )}
+              </TableCell>
               <TableCell className="text-muted-foreground whitespace-normal text-xs">
                 {field.rule}
               </TableCell>

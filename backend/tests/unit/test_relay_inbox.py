@@ -216,7 +216,7 @@ def test_GLM_은_후보_안에서만_고르고_확신이_모자라면_고르지_
         )
 
 
-def test_실행은_대상의_식별자로_참조_대조하고_멈춘_실행을_작업함이_집는다(
+def test_실행은_대상의_식별자로_참조_대조하고_남은_미해결을_작업함이_집는다(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from relay_core import runner, sp
@@ -249,12 +249,13 @@ def test_실행은_대상의_식별자로_참조_대조하고_멈춘_실행을_�
     work = Workdir(tmp_path / "work", "t")
     fake = FakeSubmitter()
 
-    held = runner.run(pipeline, work, fake)  # type: ignore[arg-type]
-    assert held.status == "blocked" and "미해결" in held.message, held.message
+    first = runner.run(pipeline, work, fake)  # type: ignore[arg-type]
+    # 미해결은 실행을 멈추지 않는다 — 그 참조만 비워 두고 나머지로 계획을 올린다.
+    assert first.status == "planned" and "대상에 없는 참조" in first.message, first.message
     assert asked and asked[0] == ("http://sp.test", "tok", "t_site")  # 보낼 곳과 같은 대상
-    blocked = inbox.blocked_run(work)
-    assert blocked is not None
-    references, _ = inbox.parse(inbox.read(work, blocked[0]), body)
+    found = inbox.open_run(work)
+    assert found is not None
+    references, _ = inbox.parse(inbox.read(work, found[0]), body)
     assert {one.text for one in references} == {"서울시험소", "부산 시험소"}
 
     recipe.write_text(
@@ -272,7 +273,7 @@ def test_실행은_대상의_식별자로_참조_대조하고_멈춘_실행을_�
     )
     done = runner.run(pipeline, work, fake)  # type: ignore[arg-type]
     assert done.status == "planned", done.message
-    assert inbox.blocked_run(work) is None
+    assert inbox.open_run(work) is None
 
 
 def test_값이_갈리는_칸은_모으는_칸으로_바꾸면_풀린다(tmp_path: Path) -> None:

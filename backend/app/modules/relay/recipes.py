@@ -2,8 +2,8 @@
 
     초안   AI(MCP) · 사람 누구나(시스템 관리자) — 판 번호가 하나 는다. 켜진 판은 그대로다.
     시험   미러에 그 판을 돌려 본다 — **대상에 아무것도 안 보낸다.** 「켜면 무엇이
-           바뀌나」 를 지난번 적용된 출력과 견줘 보인다(생성 · 고침 · 무덤), 미해결 · 가린
-           패턴 보고서와 함께.
+           바뀌나」 를 지난번 적용된 출력과 견줘 보인다(생성 · 고침 · 무덤), 보내지 않을
+           것(전송 보류) · 미해결 · 가린 패턴 보고서와 함께.
     켜기   **사람이 화면에서만**(PAT 를 거절한다) — 다음 실행부터 그 판이 돈다.
 
 켜진 판이 없으면 정의 파일의 `recipe` 가 돈다(개발 · 처음 들일 때). 정의가 DB 의 판뿐이면
@@ -24,20 +24,26 @@ from sqlalchemy.orm import Session
 
 from app.config import get_settings
 from app.modules.accounts.models import User
+from app.modules.relay import overlap
 from app.modules.relay.models import RelayRecipe
 from app.shared import audit
 from app.shared.errors import AppError, Conflict, NotFound, code
-from relay_core import aliases, compute, sp, typedraft
+from relay_core import aliases, baseline, compute, sp, typedraft, withheld
 from relay_core.compute import check as check_computed
 from relay_core.convert import Source, convert
+from relay_core.definition import Others
 from relay_core.describe import Described, lineage
 from relay_core.diff import delta
+from relay_core.kept import Tally
 from relay_core.mirror import Mirror
+from relay_core.recipe import MALFORMED, flaw
 from relay_core.runner import counts_of
 from relay_core.state import MirrorFile, Workdir
+from relay_core.unread import Unread
 
 #: 시험이 돌려줄 보고서의 길이 — MCP 응답이 끝없이 커지지 않게.
 REPORT_MAX = 20_000
+MALFORMED_RECIPE = "레시피의 형식이 올바르지 않습니다"
 
 
 def versions(db: Session, slug: str) -> list[RelayRecipe]:
@@ -91,22 +97,31 @@ def problems_of(found: Described, body: dict[str, Any]) -> list[str]:
     return out
 
 
+def review(found: Described, body: dict[str, Any]) -> list[str]:
+    """저장 · 테스트할 때 말할 것 — 모양이 틀렸으면 그것부터(나머지는 읽을 수 없다)."""
+    broken = flaw(body)
+    return [f"{MALFORMED_RECIPE}: {broken}"] if broken else problems_of(found, body)
+
+
 def with_recipe(found: Described, body: dict[str, Any], label: str) -> Described:
-    """켜진 판으로 계보 · 타입을 다시 센다 — 지도와 상세가 **실제로 도는 판**을 그리게."""
-    found.types = [
-        str(one["type_slug"]) for one in body.get("types") or [] if "type_slug" in one
-    ]
-    found.relations = sorted(
-        {
-            str(one.get("relation"))
-            for one in body.get("relations") or []
-            if one.get("relation")
-        }
-    )
-    found.lineage = lineage(body, found.columns, same=found.columns_all)
-    found.problems = [one for one in found.problems if not one.startswith("레시피")]
-    found.problems += problems_of(found, body)
+    """켜진 판으로 계보 · 타입을 다시 센다 — 지도와 상세가 **실제로 도는 판**을 그리게. 읽을 수
+    없는 레시피는 그 파이프라인의 정의 오류다 — 던지면 정의를 모두 읽는 자리(지도 · 타이머)가
+    하나 때문에 멈춘다."""
     found.recipe_label = label
+    found.problems = [one for one in found.problems if not one.startswith("레시피")]
+    try:
+        found.types = overlap.types_of(body)
+        found.relations = sorted(
+            {
+                str(one.get("relation"))
+                for one in body.get("relations") or []
+                if one.get("relation")
+            }
+        )
+        found.lineage = lineage(body, found.columns, same=found.columns_all)
+        found.problems += problems_of(found, body)
+    except MALFORMED as failure:
+        found.problems.append(f"{MALFORMED_RECIPE}: {flaw(body) or failure}")
     return found
 
 
@@ -183,7 +198,7 @@ def save_draft(
     )
     db.commit()
     db.refresh(row)
-    return row, problems_of(found, body)
+    return row, review(found, body)
 
 
 def activate(
@@ -202,12 +217,21 @@ def activate(
     approved = approving.check(
         request, user, what="레시피 버전의 사용", refused=7, approval=approval
     )
+    # 부른 쪽이 읽은 정의는 기다리는 사이에 바뀌었을 수 있다 — 잠근 뒤에 다시 읽는다.
+    overlap.lock(db)
+    from app.modules.relay import services
+
+    found = services.by_slug(found.slug, db)
     row = get(db, found.slug, version)
     if row.status == "active":
         return row
     if row.status == "discarded":
         raise Conflict(code("RELAY", 17), f"폐기한 초안은 사용할 수 없습니다(버전 {version}).")
     _refuse_files(row.body)
+    if broken := flaw(row.body):
+        raise AppError(code("RELAY", 57), f"{MALFORMED_RECIPE}: {broken}", status=422)
+    if not found.draft:  # 사용 중인 정의가 없으면 돌지 않는다 — 정의를 사용할 때 본다
+        overlap.check(db, found.slug, found.target_server, overlap.types_of(row.body))
     before = active(db, found.slug)
     db.execute(
         update(RelayRecipe)
@@ -290,10 +314,13 @@ def dry_run(
     compare: bool = True,
     target: tuple[str, str] = ("", ""),
     computed: dict[str, Any] | None = None,
+    others: Others | None = None,
 ) -> dict[str, Any]:
     """`mirror` 를 레시피 `body` 로 바꿔 보고 지난번 적용된 출력과 견준다 — **아무것도 안
     보낸다.** 레시피 시험 · 정의 초안 시험이 같이 쓴다. `target` 은 (주소, 토큰) — 참조
-    대조(`match`)가 대상의 식별자 · 별칭을 읽는 데만 쓴다(읽기만)."""
+    대조(`match`)가 대상의 식별자 · 별칭을 읽는 데만 쓴다(읽기만). 대상을 바꾼 정의이거나
+    다른 파이프라인(`others`)이 이어받은 타입이면 실행처럼 그 기준과 견주지 않는다
+    (`relay_core.baseline`)."""
     refs = file_refs(body)
     if refs:
         return {"clean": False, "error": f"서버의 파일을 참조하는 항목: {', '.join(refs[:5])}"}
@@ -317,6 +344,12 @@ def dry_run(
             )
         except (sp.pipeline.Stop, compute.ComputeError) as stop:
             return {"clean": False, "error": str(stop)}
+        if made.unknown:
+            return {
+                "clean": False,
+                "error": "레시피 변환의 미해결을 해석할 수 없습니다. 사용하면 실행이 "
+                f"중단됩니다({made.unknown}).",
+            }
         report = root / "run" / "table-report.txt"
         unresolved_file = made.run / sp.pipeline.UNRESOLVED
         unresolved = (
@@ -344,12 +377,21 @@ def dry_run(
         }
         if not compare:  # 덜 받은 채 견주면 나머지가 다 지움(무덤)으로 보인다
             out["against"] = "일부 행만 수신해 '사용 시 전송 예정'을 집계하지 않았습니다"
+            out["withheld"] = _withheld(made.unread, Tally())
             return out
-        baseline = work.path(state.applied_run) if state.applied_run else None
-        found_delta = delta(baseline, made.run, root / "send", source=source)
+        before = baseline.trusted(work, state, server, others, root / "baseline")
+        found_delta = delta(before, made.run, root / "send", source=source, unread=made.unread)
         out["would_send"] = counts_of(found_delta)
-        out["against"] = "기준 출력" if baseline else "빈 대상 기준(첫 적재)"
+        out["against"] = "기준 출력" if before else "빈 대상 기준(첫 적재)"
+        out["withheld"] = _withheld(made.unread, found_delta.kept)
         return out
+
+
+def _withheld(unread: Unread | None, kept: Tally) -> dict[str, Any]:
+    """이 레시피로 돌면 **보내지 않을 것** — 변환하지 못한 값 · 값 충돌(실행의 전송 보류와 같은
+    셈, `relay_core.withheld`). 대상이 거부할 행은 보내 봐야 알아 여기 없다."""
+    found = withheld.build("", "", unread, kept).to_json()
+    return {name: found[name] for name in ("count", "unread", "conflicts", "kept", "places")}
 
 
 def trial(
@@ -376,7 +418,7 @@ def trial(
         mirror = sampled
     if len(mirror) == 0:
         hint = (
-            "정의가 아직 초안이라 수신 데이터가 없습니다. 정의 테스트(pipeline_test)에 "
+            "정의가 사용 중이 아니라 수신 데이터가 없습니다. 정의 테스트(pipeline_test)에 "
             "recipe_version을 지정하면 원천 데이터를 수신해 이 레시피로 변환합니다."
             if found.draft
             else "아직 수신 데이터가 없습니다. 먼저 [즉시 실행]으로 원천 데이터를 수신하세요"
@@ -385,7 +427,7 @@ def trial(
         raise Conflict(code("RELAY", 8), hint)
     from app.modules.relay import guard, services
 
-    out: dict[str, Any] = {"version": row.version, "problems": problems_of(found, row.body)}
+    out: dict[str, Any] = {"version": row.version, "problems": review(found, row.body)}
     if found.draft:
         # 초안의 대상은 사람이 아직 안 본 주소다 — 그 토큰을 싣기 전에 울타리를 지난다.
         guard.check_target(
@@ -403,6 +445,9 @@ def trial(
             compare=sample_rows is None,
             target=(found.target_server, token),
             computed=dict(found.body.get("computed") or {}),
+            others=overlap.elsewhere(
+                db, found.slug, found.target_server, overlap.types_of(row.body)
+            ),
         )
     )
     out.pop("_relations_seen", None)

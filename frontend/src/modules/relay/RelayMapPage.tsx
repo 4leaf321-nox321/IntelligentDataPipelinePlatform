@@ -14,11 +14,13 @@ import { RadioTower, RefreshCw } from 'lucide-react'
 import { useSearchParams } from 'react-router-dom'
 
 import { isRenamable, relayApi } from '@/modules/relay/api'
+import { ENDED } from '@/modules/relay/board'
 import { ConsumerNameDialog } from '@/modules/relay/ConsumerNameDialog'
 import { TYPES_FOLD_AT, foldOf, foldTypes } from '@/modules/relay/fold'
 import {
   ATTENTION_FILTER,
   buildGraph,
+  endedCount,
   isFiltered,
   nodesOfKind,
   statusOptions,
@@ -43,7 +45,7 @@ import { shownDateTime } from '@/shared/lib/datetime'
 const SELECT = 'border-input bg-background h-8 rounded-md border px-2 text-sm'
 
 /** 범례 — 선의 색 · 모양이 무엇을 말하나. 판정은 배지와 같은 표에서 온다. */
-function Legend({ canRename }: { canRename: boolean }) {
+function Legend({ canRename, ended }: { canRename: boolean; ended: boolean }) {
   const line = (className: string, dashed = false) => (
     <svg width="28" height="8" aria-hidden className={className}>
       <line
@@ -70,6 +72,7 @@ function Legend({ canRename }: { canRename: boolean }) {
       <li className="flex items-center gap-1">
         {line('text-muted-foreground/60', true)}초안(미사용, 정의 버전을 사용하기 전에는 실행되지 않음)
       </li>
+      {ended && <li>사용 종료한 파이프라인은 상태 필터에서 '사용 종료'를 선택할 때만 표시</li>}
       <li className="flex items-center gap-1">
         {line('text-muted-foreground/40', true)}후속 수신처(이 플랫폼이 전송하지 않음)
       </li>
@@ -81,6 +84,10 @@ function Legend({ canRename }: { canRename: boolean }) {
       <li className="flex items-center gap-1">
         <StatusBadge kind="relay_reconcile" value="drift" />
         N건 = 마지막 대조에서 대상 SP와 기준 출력이 다른 객체 · 관계 수
+      </li>
+      <li className="flex items-center gap-1">
+        <StatusBadge kind="relay_withheld" value="grown" />
+        N건 = 마지막 실행에서 전송하지 않은 항목 수(마지막 적용 이후 증가한 경우만 표시)
       </li>
     </ul>
   )
@@ -136,13 +143,17 @@ export default function RelayMapPage() {
     setParams(next, { replace: true })
   }
 
+  const ended = graph ? endedCount(graph) : 0
+  // 사용을 종료한 것은 고를 때만 그린다 — 수도 그렇게 센다(고르지 않으면 「사용 종료 N개 숨김」).
+  const hidden = filter.status === ENDED ? 0 : ended
   const pipelines = graph ? nodesOfKind(graph, 'pipeline') : []
+  const total = pipelines.length - hidden
   const shownPipelines = visible ? pipelines.filter((one) => visible.has(one.id)) : pipelines
   const viewParam = params.get('view')
   const view: MapView =
     viewParam === 'summary' || viewParam === 'full'
       ? viewParam
-      : pipelines.length > SUMMARY_AT
+      : total > SUMMARY_AT
         ? 'summary'
         : 'full'
   const drawn = useMemo(() => {
@@ -321,15 +332,34 @@ export default function RelayMapPage() {
             )}
             <span className="text-muted-foreground ml-auto text-xs">
               파이프라인 {shownPipelines.length}
-              {visible ? ` / ${pipelines.length}` : ''} · 생성 시각{' '}
+              {isFiltered(filter) ? ` / ${total}` : ''}
+              {hidden > 0 && (
+                <>
+                  {' · '}
+                  <button
+                    type="button"
+                    className="hover:text-foreground underline underline-offset-2"
+                    title="클릭하면 사용을 종료한 파이프라인만 표시합니다."
+                    onClick={() => pick('status', ENDED)}
+                  >
+                    사용 종료 {hidden}개 숨김
+                  </button>
+                </>
+              )}
+              {' · '}생성 시각{' '}
               {shownDateTime(map.data?.generated_at)}
               {checkedAt && ` · 대상 상태 조회 ${shownDateTime(checkedAt)}`}
             </span>
           </div>
 
-          <Legend canRename={canRename} />
+          <Legend canRename={canRename} ended={ended > 0} />
 
-          {shownPipelines.length === 0 ? (
+          {total === 0 ? (
+            <EmptyState
+              title="사용 중인 파이프라인 없음"
+              hint="모든 파이프라인의 사용을 종료했습니다. 상태 필터에서 '사용 종료'를 선택하면 표시됩니다."
+            />
+          ) : shownPipelines.length === 0 ? (
             <EmptyState
               title="필터 조건에 맞는 파이프라인 없음"
               hint="원천 시스템, 대상, 타입, 상태 중 하나를 '전체'로 변경하거나 [필터 해제]를 클릭하세요."

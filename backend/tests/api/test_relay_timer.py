@@ -39,13 +39,11 @@ def test_상태_파일이_깨진_파이프라인만_건너뛰고_나머지는_�
     assert good in queued and bad not in queued
     assert len(failed) == 1 and failed[0].startswith(f"{bad}(실행 등록")
 
+    # 뒤 단계도 예외 없이 끝나고, 같은 까닭을 되풀이하지 않는다.
     failed.clear()
-    alerts.watch_late(db, failed=failed)  # 예외 없이 끝난다
-    assert [one.split("(")[0] for one in failed] == [bad]
-
-    failed.clear()
-    services.settle_all(db, failed)
-    assert [one.split("(")[0] for one in failed] == [bad]
+    assert alerts.watch_late(db, failed=failed) == []
+    assert services.settle_all(db, failed) == []
+    assert failed == []
 
 
 def _due_script() -> ModuleType:

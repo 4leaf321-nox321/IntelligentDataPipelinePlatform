@@ -73,7 +73,12 @@ cd backend
 
 cd ../frontend
 npm run lint && npm test && npm run build
+
+cd ..
+backend/.venv/bin/python devtools/e2e/run.py --no-build   # 진짜 브라우저로 화면을 끝까지
 ```
+
+밀기 전에는 `scripts/before_push.sh` 하나로 위의 것을 CI 와 같은 조건에서 모두 돌린다.
 
 API 스키마가 바뀌면: `backend/scripts/export_openapi.py` → `frontend` 에서 `npm run api:types`.
 
@@ -96,6 +101,16 @@ cd backend
 파이프라인의 실행, 적용이 끝난 뒤에 넣고, 불일치가 있으면 홈의 '확인 필요'에 표시된다. 대상 목록은 커서로 2,000개씩
 흘려 읽는다. 정의는 `RELAY_PIPELINES_DIR`(운영 `<DATA_DIR>/relay/pipelines`)에 두고, 인증 정보는 정의에 적지 않고
 `token_env`의 환경 변수로 준다.
+
+**전송 보류** — 레시피가 변환하지 못한 값, 같은 식별자인데 행마다 다른 값, 대상이 거부한 행은 그것만 빼고 나머지를
+보낸다. 뺀 것은 대상의 기존 값을 그대로 두고, 파이프라인 상세의 [전송 보류]에 사유와 건수를 표시한다. 원인이 풀리면
+다음 실행이 스스로 보낸다. 타이머가 넣은 실행, 대조가 실패하면 다음 날을 기다리지 않고 다시 실행한다(**자동 재시도**,
+`RELAY_RETRY_MINUTES` 기본 10, 30, 60분). 다른 파이프라인이 보낼 객체를 가리켜 빠진 행은, 그 파이프라인의 계획이
+적용되면 타이머가 한 번 더 실행해 보낸다(**후속 실행**, `RELAY_FOLLOW_MAX`).
+
+**알림** — 실행 실패, 적용 대기, 전송 보류, 대상 불일치는 상태가 바뀔 때 한 번 알린다. 받는 사람은 파이프라인마다
+지정한 **담당자**이고, 지정하지 않았으면 시스템 관리자 전원이다. 타이머나 작업 워커가 멈춘 것은 서로가 확인해 알리고,
+둘 다 멈추면 `GET /api/relay/health`(503)를 사내 모니터링이 본다([운영 문서](deploy/README_OPERATOR.md)).
 
 **MCP(8082)** — `mcp_server/`(별도 venv). AI(Claude Desktop)가 사용자의 PAT 로 붙어 **원천을 탐색하고**
 (어댑터: REST, OData, 파일(CSV, Excel, JSON, Parquet. 서버 폴더, 공유 폴더 `smb://`, SFTP, URL), XML/SOAP, Kafka
@@ -120,6 +135,6 @@ scripts/sync_sp_pipeline.sh --check      # 사본이 VERSION 의 해시와 같�
 
 ## 개발 규칙
 
-[AGENTS.md](AGENTS.md) 가 정본이다(틀의 규칙 그대로 — 온톨로지 절은 이 저장소에 해당하지 않는다).
-배포 절차는 틀의 것을 그대로 들고 왔고 아직 relay 에 맞게 고치지 않았다 — [개발 계획](docs/개발계획.md)
-「알고 있는 남은 일」.
+[AGENTS.md](AGENTS.md) 가 정본이다 — 틀의 규칙을 이 저장소에 맞게 다듬은 것이다. 화면과 서버의 문구는
+[docs/용어.md](docs/용어.md)를 따른다. 설치와 운영은 [deploy/README_OPERATOR.md](deploy/README_OPERATOR.md)가, 설계의
+까닭과 남은 일은 [docs/개발계획.md](docs/개발계획.md)와 [docs/adr/](docs/adr/)가 말한다.

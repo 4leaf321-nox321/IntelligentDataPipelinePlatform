@@ -15,16 +15,15 @@
 
 from __future__ import annotations
 
-import json
 import logging
 from datetime import UTC, datetime
-from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
 import httpx
 
 from app.config import get_settings
+from app.modules.relay import shared
 
 log = logging.getLogger(__name__)
 
@@ -44,30 +43,14 @@ def host() -> str:
     return urlsplit(url).hostname or "" if url else ""
 
 
-def _file() -> Path:
-    return get_settings().relay_work_dir.parent / FILE
-
-
 def last() -> dict[str, Any] | None:
     """마지막 전송 결과 — `{at, ok, error}`. 보낸 적이 없으면 None."""
-    file = _file()
-    if not file.is_file():
-        return None
-    try:
-        body = json.loads(file.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
-    return body if isinstance(body, dict) else None
+    return shared.read(FILE) or None
 
 
 def _record(ok: bool, error: str = "") -> None:
-    file = _file()
     try:
-        file.parent.mkdir(parents=True, exist_ok=True)
-        file.write_text(
-            json.dumps({"at": datetime.now(UTC).isoformat(), "ok": ok, "error": error}),
-            encoding="utf-8",
-        )
+        shared.write(FILE, {"at": datetime.now(UTC).isoformat(), "ok": ok, "error": error})
     except OSError:
         log.warning("중계 알림 웹훅의 전송 결과를 기록하지 못했습니다.")
 
@@ -92,7 +75,8 @@ def send(*, kind: str, title: str, body: str | None = None, link: str | None = N
     payload = {"text": text, "title": title, "body": body or "", "link": target, "kind": kind}
     try:
         answer = httpx.post(url, json=payload, timeout=TIMEOUT_SECONDS)
-    except httpx.HTTPError as error:
+    except (httpx.HTTPError, httpx.InvalidURL, ValueError) as error:
+        # 주소의 모양이 틀려도 여기서 끝낸다 — 던지면 화면의 알림까지 거둬진다.
         log.warning("중계 알림 웹훅 전송 실패: %s", type(error).__name__)
         _record(False, f"연결 실패({type(error).__name__})")
         return False

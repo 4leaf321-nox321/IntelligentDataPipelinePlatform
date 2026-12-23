@@ -66,9 +66,10 @@ backend/.venv/bin/python devtools/e2e/run.py --no-build   # 빌드한 frontend/d
 ```
 
 진짜 브라우저(Playwright · Chromium, `.work/e2e/venv` — 없으면 만든다)로 로그인 → 연결 지도 → 정의 파일에서 정의 판
-초안 작성 · 저장 → 그 판의 정의 시험(원천 쪽) → 새 연결의 탐색 · 정의 판 저장 → 새 파이프라인 상세를 누른다. 단계마다
-화면 사진이 `.work/e2e/shots/` 에, 서버 기록이 `.work/e2e/api.log` 에 남는다. 화면의 JavaScript 오류가 하나라도 나면
-실패다.
+초안 작성(실행 주기의 시각 둘 · 요일) · 저장 → 그 판의 정의 시험(원천 쪽) → 사용 → 담당자 변경 → 새 연결의 탐색 · 정의 판
+저장 → 새 파이프라인 상세 → 사용 종료 → 지도에서 숨김을 누르고, 끝으로 **메뉴의 모든 화면**을 한 번씩 연다. 단계마다
+화면 사진이 `.work/e2e/shots/` 에, 서버 기록이 `.work/e2e/api.log` 에 남는다. 화면의 JavaScript 오류가 하나라도 나거나, 그리다
+멈춘 화면('화면 표시 오류')이 있거나, 메뉴의 화면이 부른 API 가 하나라도 실패하면 실패다.
 
 - **따로 세우고 끝나면 내린다** — DB `datarelay_e2e`(개발 DB 의 접속 정보에서 이름만 바꿔 매번 새로), API 8095(빌드한
   화면을 함께 서빙), 샘플 PLM 8096, 관리자 `e2e-admin`(비밀번호는 매번 무작위 — `.work/e2e/admin.json`). 끌 때는 이
@@ -76,7 +77,8 @@ backend/.venv/bin/python devtools/e2e/run.py --no-build   # 빌드한 frontend/d
 - 대상 SP 는 세우지 않는다 — 실행 · 적용 · 미해결 작업함은 위의 한 바퀴가 본다.
 - 브라우저가 쓰는 시스템 라이브러리(`libnss3` …)가 PC 에 없으면 sudo 없이 패키지만 내려받아 `.work/e2e/libroot` 에
   풀어 쓴다. Playwright 가 기대하는 Chromium 이 캐시에 없으면 캐시의 가장 새 headless shell 로 띄운다.
-- 2026-11-08 처음 돌려 7단계 모두 통과.
+- **CI 의 `e2e` 작업과 `scripts/before_push.sh` 가 돌린다**(2026-12-23부터, 12단계 · 30초쯤). CI 에서 실패하면 그 실행의
+  Artifacts 에 화면 사진과 서버 기록이 7일 남는다.
 
 시험 인스턴스 화면은 http://127.0.0.1:8087 — 관리자 계정과 (바뀐) 비밀번호는
 `.work/sandbox_sp/admin.json`. 계획은 화면의 「작업」 에서도 적용할 수 있고, 그러면 다음 `run` 이

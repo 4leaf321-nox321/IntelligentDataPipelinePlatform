@@ -9,8 +9,9 @@
     python -m relay_core.cli reconcile <정의.json> [--plan]    대상과 대조 · 보정 계획
     python -m relay_core.cli trace <정의.json> --type T --key K 값의 출처(거꾸로 보기, JSON)
 
-끝나는 값: 0 정상(보낼 것 없음 · 올림 · 적용 · 대상과 같음) · 1 사람이 볼 것(미해결 · 계획
-오류 · 대상과 어긋남) · 2 멈춤(원천 · 대상 · 정의 오류). 야간 작업의 경보로 쓴다.
+끝나는 값: 0 정상(보낼 것 없음 · 올림 · 적용 · 대상과 같음) · 1 사람이 볼 것(계획 오류 ·
+마지막 적용 뒤 늘어난 전송 보류 · 대상과 어긋남) · 2 멈춤(원천 · 대상 · 정의 오류). 야간
+작업의 경보로 쓴다.
 """
 
 from __future__ import annotations
@@ -21,7 +22,7 @@ import os
 import sys
 from pathlib import Path
 
-from relay_core import intake, reconcile, runner, trace
+from relay_core import intake, reconcile, runner, trace, withheld
 from relay_core.adapters.rest import SourceError
 from relay_core.definition import DefinitionError, Pipeline, load
 from relay_core.state import Workdir
@@ -84,7 +85,8 @@ def main(argv: list[str] | None = None) -> int:
             if not args.type_slug or not args.key:
                 print("오류: trace에는 --type과 --key가 필요합니다.", file=sys.stderr)
                 return 2
-            got = trace.trace(work, pipeline.recipe, args.type_slug, args.key)
+            server = pipeline.target.server
+            got = trace.trace(work, pipeline.recipe, args.type_slug, args.key, server=server)
             print(json.dumps(got.to_json(), ensure_ascii=False, indent=2))
             return 0
         if args.command == "reconcile" and not args.plan:
@@ -134,7 +136,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"계획: {outcome.link}")
     if outcome.counts:
         print(json.dumps(outcome.counts, ensure_ascii=False))
-    return 1 if outcome.status == "blocked" else 0
+    return 1 if outcome.status == "blocked" or withheld.growth(outcome.withheld) else 0
 
 
 def check(pipeline: Pipeline) -> int:

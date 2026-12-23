@@ -18,7 +18,9 @@ import {
   withAuthKind,
   withReconcileKind,
   withSchedule,
+  withScheduleDay,
   withWeekday,
+  timesOf,
 } from '@/modules/relay/definitionEdit'
 
 const BASE = {
@@ -87,6 +89,23 @@ describe('정의 편집의 규칙', () => {
       every_minutes: 30,
     })
     expect(withSchedule({ daily_at: '01:00' }, 'manual', '')).toBeUndefined()
+  })
+
+  it('실행 주기 — 시각은 하나면 글 · 여럿이면 목록, 요일은 안 고르면 칸이 없다(매일)', () => {
+    expect(timesOf(undefined)).toEqual([])
+    expect(timesOf({ daily_at: '01:00' })).toEqual(['01:00'])
+    expect(timesOf({ daily_at: ['06:00', '18:00'] })).toEqual(['06:00', '18:00'])
+    expect(withSchedule({ daily_at: '06:00', weekdays: ['mon'] }, 'daily', ['06:00', '18:00'])).toEqual({
+      daily_at: ['06:00', '18:00'],
+      weekdays: ['mon'],
+    })
+    expect(withSchedule({ daily_at: ['06:00', '18:00'] }, 'daily', ['18:00'])).toEqual({ daily_at: '18:00' })
+    expect(withScheduleDay({ daily_at: '01:00' }, 'fri', true)).toEqual({ daily_at: '01:00', weekdays: ['fri'] })
+    expect(withScheduleDay({ daily_at: '01:00', weekdays: ['금'] }, 'mon', true)).toEqual({
+      daily_at: '01:00',
+      weekdays: ['mon', 'fri'],
+    })
+    expect(withScheduleDay({ every_minutes: 60, weekdays: ['fri'] }, 'fri', false)).toEqual({ every_minutes: 60 })
   })
 
   it('대조 주기 — 서버 기본 · 매주 요일 · N일마다 · 사용 안 함, 시각은 남긴다', () => {

@@ -23,7 +23,9 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
-from relay_core.state import Workdir
+from relay_core.baseline import moved
+from relay_core.kept import MARK
+from relay_core.state import Workdir, run_stamp
 
 ROWS_MAX = 50
 SEEN_MAX = 10
@@ -52,6 +54,9 @@ class FieldTrace:
     """기준 출력의 값(없으면 None)."""
     seen: list[dict[str, Any]] = field(default_factory=list)
     """원천 행들의 원래 값 — `{"value": 원문, "rows": [행 번호 …]}`, 다른 값끼리."""
+    kept: str = ""
+    """이 칸을 보내지 않고 대상의 값을 둔 까닭(전송 보류) — 「값 매핑에 없는 값」. `key` 의
+    것이면 행 전체를 두었다."""
 
 
 @dataclass
@@ -181,6 +186,8 @@ def _baseline_row(run: Path, type_slug: str, key: str) -> dict[str, Any] | None:
     files = [
         folder / f"{type_slug}.json",
         *sorted(folder.glob(f"{type_slug}-[0-9][0-9][0-9].json")),
+        # 식별자를 변환하지 못해 출력에서 빠졌지만 대상에 그대로 둔 객체(`relay_core.kept`).
+        *sorted(folder.glob(f"{type_slug}-kept-[0-9][0-9][0-9].json")),
     ]
     for file in files:
         if not file.is_file():
@@ -298,16 +305,23 @@ def _source_table(
     return _mirror_table(work)
 
 
-def trace(work: Workdir, recipe_now: Recipe, type_slug: str, key: str) -> Trace:
+def trace(
+    work: Workdir, recipe_now: Recipe, type_slug: str, key: str, *, server: str = ""
+) -> Trace:
     """`type_slug` 의 객체 `key` 를 거꾸로 본다. `recipe_now` 는 지금 쓰는 레시피 — 기준 실행의
-    사본이 없을 때만 쓴다."""
+    사본이 없을 때만 쓴다. `server` 는 정의의 대상 — 기준 · 대조 보고서가 다른 대상의 것이면
+    없는 것으로 본다(대상을 바꾼 뒤 첫 실행이 버린다, `baseline.rebase`)."""
     key = key.strip()
     out = Trace(type_slug=type_slug, key=key)
     state = work.load_state()
+    elsewhere = moved({"server": state.server}, server)
+    if elsewhere:
+        state.applied_run = state.applied_at = None
     run = work.path(state.applied_run) if state.applied_run else None
     out.run, out.applied_at = state.applied_run or "", state.applied_at or ""
-    # 조각을 접은 기준(`<때>-partial`)은 그 실행의 레시피 · 원천 표를 쓴다.
-    stamp = run.name.removesuffix("-partial") if run else ""
+    # 조각을 접은 기준(`<때>-partial`) · 대상에 둔 것을 얹은 기준(`<때>-kept`)은 그 실행의
+    # 레시피 · 원천 표를 쓴다.
+    stamp = run_stamp(run.name) if run else ""
 
     types = _types(_recipe(work, stamp, recipe_now, out))
     spec = types.get(type_slug)
@@ -324,8 +338,8 @@ def trace(work: Workdir, recipe_now: Recipe, type_slug: str, key: str) -> Trace:
         out.note = str(baseline.get("_note") or "")
     elif run:
         out.problems.append(
-            "기준 출력에 이 식별자가 없습니다. 아직 적용되지 않았거나, 레시피가 미해결로 "
-            "제외했거나, 대상에만 존재하는 객체입니다."
+            "기준 출력에 이 식별자가 없습니다. 아직 적용되지 않았거나, 전송 보류로 "
+            "제외되었거나, 대상에만 존재하는 객체입니다."
         )
     else:
         out.problems.append("적용한 계획이 없어 기준 출력 없이 현재 미러에서 조회합니다.")
@@ -356,6 +370,7 @@ def trace(work: Workdir, recipe_now: Recipe, type_slug: str, key: str) -> Trace:
         text, columns = _rule(one, types)
         item = FieldTrace(name=str(name), rule=text, columns=columns)
         item.value = (baseline or {}).get(str(name))
+        item.kept = str(((baseline or {}).get(MARK) or {}).get(str(name)) or "")
         if columns:
             seen: dict[str, list[int]] = {}
             for number, row in matched:
@@ -372,5 +387,6 @@ def trace(work: Workdir, recipe_now: Recipe, type_slug: str, key: str) -> Trace:
     ]
     if run:
         out.relations = _relations(run, type_slug, key)
-    out.reconcile = _reconcile(work, type_slug, key, out.applied_at)
+    if not elsewhere:
+        out.reconcile = _reconcile(work, type_slug, key, out.applied_at)
     return out

@@ -1,10 +1,16 @@
 """일정 — 정의의 `schedule` 로 「지금 돌 차례인가」 를 가른다(타이머가 5분마다 묻는다).
 
-    {"daily_at": "01:00"}      매일 그 시각(서버의 현지 시각) 뒤 첫 차례에 한 번
-    {"every_minutes": 60}      마지막 실행에서 그만큼 지나면
+    {"daily_at": "01:00"}                매일 그 시각(서버의 현지 시각) 뒤 첫 차례에 한 번
+    {"daily_at": ["06:00", "18:00"]}     매일 그 시각마다 한 번씩
+    {"every_minutes": 60}                마지막 실행에서 그만큼 지나면
 
-일정이 없으면 화면 · 명령으로만 돈다. SP 연동 지침서의 확정(§12-A 1)은 「야간 1회 + 수동 실행」
+어느 쪽이든 `"weekdays": ["mon", "fri"]` 를 더하면 **그 요일에만 차례가 온다.** 일정이 없으면
+화면 · 명령으로만 돈다. SP 연동 지침서의 확정(§12-A 1)은 「야간 1회 + 수동 실행」
 이다.
+
+**놓친 시각은 한 번으로 갚는다** — 타이머가 멈췄다 돌아오면 지난 시각이 몇 개든 바로 한 번만
+돈다(다른 요일이어도 — 한 주를 통째로 거르지 않게). 한 번도 돌지 않은 파이프라인은 바로 첫
+차례다. 다만 요일을 골랐으면 그 요일의 첫 시각까지 기다린다: 놓친 것이 아니라 안 온 것이다.
 
 **늦음**(`late`) — 일정대로라면 끝났어야 할 실행이 끝나지 않았다. 실패 · 멈춤은 실행이 끝나며
 알리지만, 실행이 아예 안 끝나면(작업 워커가 멈춤 · 실행이 걸림 · 타이머가 안 돎) 끝날 때 알리는
@@ -20,13 +26,18 @@
 
 `at` 을 안 적으면 서버의 `RELAY_RECONCILE_AT`, `reconcile` 을 안 적으면 서버의
 `RELAY_RECONCILE_DAYS` · `RELAY_RECONCILE_AT` 그대로다. 차례가 와도 **그 파이프라인의 실행 ·
-적용이 끝난 뒤에** 넣는다(`app/modules/relay/services.reconcile_due`) — 적용 중인 대상을 읽으면
-반쯤 들어간 것을 어긋남으로 센다.
+적용이 끝난 뒤에** 넣는다(`app/modules/relay/services.reconcile_turn`) — 적용 중인 대상을
+읽으면 반쯤 들어간 것을 어긋남으로 센다.
+
+**자동 재시도**(`retry`) — 타이머가 넣은 실행 · 대조가 **실패하면**(원천 · 대상이 안 닿음 …)
+서버의 `RELAY_RETRY_MINUTES`(기본 10 · 30 · 60분)만큼 기다려 다시 넣는다. 하루 한 번 도는
+파이프라인은 새벽의 몇 분 장애로 하루를 통째로 거르고, 대조는 한 주를 걸렀다(2026-12-22 점검).
 """
 
 from __future__ import annotations
 
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any
@@ -39,36 +50,86 @@ class ScheduleError(ValueError):
     """원인을 문장으로 아는 실패 — 작업 틀이 예외 이름 · 스택 없이 그 문장만 보인다."""
 
 
+#: 요일 — 정의에는 영어 세 글자(`sun`)나 한 글자(`일`)로. 차례는 `datetime.weekday()`.
+WEEKDAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
+_KO_DAYS = "월화수목금토일"
+
+
 def check(schedule: Any) -> dict[str, Any] | None:
-    """모양을 본다 — 모르는 칸 · 틀린 시각은 거절한다(조용히 안 도는 일정이 가장 나쁘다)."""
+    """모양을 본다 — 모르는 칸 · 틀린 시각은 거절한다(조용히 안 도는 일정이 가장 나쁘다). 같은
+    뜻은 한 모양으로 돌려준다: 시각이 하나면 글자 하나, 여럿이면 차례대로, 요일은 월요일부터
+    (일곱이 다면 적지 않는다)."""
     if schedule in (None, {}):
         return None
-    if not isinstance(schedule, dict) or len(schedule) != 1:
+    given = set(schedule) if isinstance(schedule, dict) else set()
+    how = given & {"daily_at", "every_minutes"}
+    if len(how) != 1 or not isinstance(schedule, dict):
         raise ScheduleError(
-            'schedule은 {"daily_at": "HH:MM"} 또는 {"every_minutes": N} 중 하나여야 합니다.'
+            'schedule은 {"daily_at": "HH:MM"}, {"daily_at": ["HH:MM", …]}, '
+            '{"every_minutes": N} 중 하나여야 합니다. "weekdays"로 요일을 더할 수 있습니다.'
         )
+    unknown = sorted(given - how - {"weekdays"})
+    if unknown:
+        raise ScheduleError(
+            f"schedule: 지원하지 않는 항목입니다: {', '.join(unknown)} "
+            "(허용 항목: daily_at, every_minutes, weekdays)"
+        )
+    out: dict[str, Any]
     if "daily_at" in schedule:
-        if not _HHMM.fullmatch(str(schedule["daily_at"])):
+        times = schedule["daily_at"]
+        names = times if isinstance(times, list) else [times]
+        wrong = [one for one in names if not _HHMM.fullmatch(str(one))]
+        if wrong or not names:
             raise ScheduleError(
-                f"daily_at은 HH:MM(24시간) 형식이어야 합니다: {schedule['daily_at']!r}"
+                f"daily_at은 HH:MM(24시간) 형식이어야 합니다: {wrong[0] if wrong else times!r}"
             )
-        return {"daily_at": str(schedule["daily_at"])}
-    if "every_minutes" in schedule:
+        clocks = sorted({str(one) for one in names})
+        out = {"daily_at": clocks if len(clocks) > 1 else clocks[0]}
+    else:
         minutes = schedule["every_minutes"]
-        if not isinstance(minutes, int) or minutes < 5:
+        if not isinstance(minutes, int) or isinstance(minutes, bool) or minutes < 5:
             raise ScheduleError(
                 "every_minutes는 5 이상의 정수여야 합니다(타이머가 5분마다 확인합니다)."
             )
-        return {"every_minutes": minutes}
-    raise ScheduleError(f"지원하지 않는 실행 주기입니다: {', '.join(schedule)}")
+        out = {"every_minutes": minutes}
+    days = _weekdays(schedule.get("weekdays"), "schedule") if "weekdays" in given else ()
+    if days and len(days) < len(WEEKDAYS):
+        out["weekdays"] = [WEEKDAYS[one] for one in days]
+    return out
+
+
+def _times(schedule: dict[str, Any]) -> list[tuple[int, int]]:
+    given = schedule["daily_at"]
+    clocks = given if isinstance(given, list) else [given]
+    return sorted((int(one[:2]), int(one[3:])) for one in map(str, clocks))
+
+
+def _days(schedule: dict[str, Any]) -> set[int]:
+    """도는 요일(`datetime.weekday()`) — 안 골랐으면 모두."""
+    names = schedule.get("weekdays")
+    return {WEEKDAYS.index(one) for one in names} if names else set(range(len(WEEKDAYS)))
+
+
+def on_day(schedule: dict[str, Any], now: datetime) -> bool:
+    """오늘 돌아도 되나 — 요일을 골랐으면 그 요일인가."""
+    return now.weekday() in _days(schedule)
 
 
 def label(schedule: dict[str, Any] | None) -> str:
+    """「매일 01:00」 · 「매일 06:00, 18:00」 · 「매주 월·금 01:00」 · 「60분마다」 ·
+    「60분마다(월·금)」 · 「수동」."""
     if not schedule:
         return "수동"
+    chosen = sorted(_days(schedule)) if schedule.get("weekdays") else []
+    days = "·".join(_KO_DAYS[one] for one in chosen) + ("요일" if len(chosen) == 1 else "")
     if "daily_at" in schedule:
-        return f"매일 {schedule['daily_at']}"
-    return f"{schedule['every_minutes']}분마다"
+        clocks = ", ".join(f"{hour:02d}:{minute:02d}" for hour, minute in _times(schedule))
+        return f"매주 {days} {clocks}" if days else f"매일 {clocks}"
+    return f"{schedule['every_minutes']}분마다{f'({days})' if days else ''}"
+
+
+def _slot(schedule: dict[str, Any], day: datetime, clock: tuple[int, int]) -> datetime:
+    return day.replace(hour=clock[0], minute=clock[1], second=0, microsecond=0)
 
 
 def due(schedule: dict[str, Any] | None, last: datetime | None, now: datetime) -> bool:
@@ -76,21 +137,74 @@ def due(schedule: dict[str, Any] | None, last: datetime | None, now: datetime) -
     if not schedule:
         return False
     if "every_minutes" in schedule:
+        if not on_day(schedule, now):
+            return False
         return last is None or now - last >= timedelta(minutes=int(schedule["every_minutes"]))
-    hour, minute = (int(part) for part in str(schedule["daily_at"]).split(":"))
-    slot = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
-    if slot > now:
-        slot -= timedelta(days=1)
-    return last is None or last < slot
+    if last is None and schedule.get("weekdays"):
+        # 처음이면 그 요일의 첫 시각까지 기다린다 — 지난주의 차례를 갚으러 오늘 돌지 않는다.
+        return on_day(schedule, now) and _slot(schedule, now, _times(schedule)[0]) <= now
+    return last is None or last < _last_slot(schedule, now)
+
+
+def _last_slot(schedule: dict[str, Any], now: datetime) -> datetime:
+    """`now` 와 같거나 앞선 마지막 차례."""
+    days, clocks = _days(schedule), _times(schedule)
+    for back in range(len(WEEKDAYS) + 1):
+        day = now - timedelta(days=back)
+        if day.weekday() not in days:
+            continue
+        for clock in reversed(clocks):
+            slot = _slot(schedule, day, clock)
+            if slot <= now:
+                return slot
+    raise AssertionError("요일이 하나는 있다")  # pragma: no cover
 
 
 def next_slot(schedule: dict[str, Any], last: datetime) -> datetime:
     """`last`(마지막 실행을 넣은 때) 다음 차례 — `due` 가 참이 되는 첫 때."""
+    days = _days(schedule)
     if "every_minutes" in schedule:
-        return last + timedelta(minutes=int(schedule["every_minutes"]))
-    hour, minute = (int(part) for part in str(schedule["daily_at"]).split(":"))
-    slot = last.replace(hour=hour, minute=minute, second=0, microsecond=0)
-    return slot if slot > last else slot + timedelta(days=1)
+        slot = last + timedelta(minutes=int(schedule["every_minutes"]))
+        while slot.weekday() not in days:  # 쉬는 날이면 다음 도는 날의 0시
+            slot = _slot(schedule, slot + timedelta(days=1), (0, 0))
+        return slot
+    for ahead in range(len(WEEKDAYS) + 1):
+        day = last + timedelta(days=ahead)
+        if day.weekday() not in days:
+            continue
+        for clock in _times(schedule):
+            slot = _slot(schedule, day, clock)
+            if slot > last:
+                return slot
+    raise AssertionError("요일이 하나는 있다")  # pragma: no cover
+
+
+@dataclass(frozen=True)
+class Retry:
+    """실패한 타이머 작업을 다시 넣을 차례."""
+
+    number: int
+    """몇 번째 재시도인가(1부터)."""
+    of: int
+    """모두 몇 번까지 하나."""
+    at: datetime
+    """이때 뒤 타이머의 첫 차례에 넣는다."""
+
+
+def retry(
+    delays: Sequence[int], *, number: int, ended: datetime, next_at: datetime | None
+) -> Retry | None:
+    """`number` 번째 재시도(0 이면 일정대로 돈 것)가 `ended` 에 실패했다 — 다음 재시도, 더 할
+    것이 없으면 None. `delays` 는 재시도마다 기다릴 분이다.
+
+    일정의 다음 차례(`next_at`)가 먼저면 재시도하지 않는다 — 그 실행이 곧 재시도다(몇 분마다
+    도는 파이프라인)."""
+    if number >= len(delays):
+        return None
+    at = ended + timedelta(minutes=delays[number])
+    if next_at is not None and at >= next_at:
+        return None
+    return Retry(number + 1, len(delays), at)
 
 
 def _span(delta: timedelta) -> str:
@@ -139,9 +253,6 @@ def late(
 
 # --- 대조의 일정 ------------------------------------------------------------------------
 
-#: 요일 — 정의에는 영어 세 글자(`sun`)나 한 글자(`일`)로. 차례는 `datetime.weekday()`.
-WEEKDAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
-_KO_DAYS = "월화수목금토일"
 #: 대조 간격의 상한(일).
 EVERY_DAYS_MAX = 365
 _RECONCILE_KEYS = ("weekdays", "every_days", "at")
@@ -173,16 +284,24 @@ class Reconcile:
         return out
 
 
-def _weekday(value: Any) -> int:
+def _weekday(value: Any, where: str) -> int:
     text = str(value).strip().lower()
     if text in WEEKDAYS:
         return WEEKDAYS.index(text)
     if len(text) == 1 and text in _KO_DAYS:
         return _KO_DAYS.index(text)
     raise ScheduleError(
-        f"reconcile.weekdays의 요일은 {', '.join(WEEKDAYS)} 또는 {', '.join(_KO_DAYS)} 중 "
+        f"{where}.weekdays의 요일은 {', '.join(WEEKDAYS)} 또는 {', '.join(_KO_DAYS)} 중 "
         f"하나여야 합니다: {value!r}"
     )
+
+
+def _weekdays(given: Any, where: str) -> tuple[int, ...]:
+    """요일 목록(하나면 글자 하나도 된다) → `datetime.weekday()` 의 차례로, 겹치지 않게."""
+    names = [given] if isinstance(given, str) else given
+    if not isinstance(names, list) or not names:
+        raise ScheduleError(f'{where}.weekdays는 요일 목록이어야 합니다(예: ["sun"]).')
+    return tuple(sorted({_weekday(one, where) for one in names}))
 
 
 def check_reconcile(spec: Any) -> Reconcile | None:
@@ -204,10 +323,7 @@ def check_reconcile(spec: Any) -> Reconcile | None:
             f"(허용 항목: {', '.join(_RECONCILE_KEYS)})"
         )
     given = spec.get("weekdays")
-    names = [given] if isinstance(given, str) else given
-    if given is not None and (not isinstance(names, list) or not names):
-        raise ScheduleError('reconcile.weekdays는 요일 목록이어야 합니다(예: ["sun"]).')
-    weekdays = tuple(sorted({_weekday(one) for one in names or []}))
+    weekdays = _weekdays(given, "reconcile") if given is not None else ()
     every = spec.get("every_days", 0)
     whole = isinstance(every, int) and not isinstance(every, bool)
     if "every_days" in spec and not (whole and 1 <= every <= EVERY_DAYS_MAX):

@@ -14,7 +14,7 @@ import { Loader2 } from 'lucide-react'
 import { countsLine, relayApi } from '@/modules/relay/api'
 import type { RecipeBody, RecipeSaved, RecipeTrial, RecipeVersion } from '@/modules/relay/api'
 import { RecipeEditor } from '@/modules/relay/RecipeEditor'
-import { RecipeTrialView } from '@/modules/relay/RecipeTrialView'
+import { RecipeTrialView, recipeVerdict } from '@/modules/relay/RecipeTrialView'
 import { ConfirmDialog } from '@/shared/components/ConfirmDialog'
 import { ErrorNotice } from '@/shared/components/ErrorNotice'
 import { StatusBadge } from '@/shared/components/StatusBadge'
@@ -48,16 +48,26 @@ function TrialNote({ trial }: { trial: RecipeTrial | undefined }) {
       </p>
     )
   }
-  if (!trial.clean) {
+  const verdict = recipeVerdict(trial)
+  if (verdict === 'blocked') {
     return (
       <p className="text-destructive">
-        테스트에서 문제가 발견되었습니다. 사용하면 다음 실행이 중단됩니다. 수정한 버전으로
+        테스트에서 변환이 중단되었습니다. 사용하면 다음 실행이 중단됩니다. 수정한 버전으로
         진행하세요.
       </p>
     )
   }
   const line = countsLine(trial.would_send)
-  return <p>테스트를 통과했습니다.{line ? ` 사용 시 전송 예정: ${line}` : ''}</p>
+  const sends = line ? ` 사용 시 전송 예정: ${line}` : ''
+  if (verdict === 'withheld') {
+    return (
+      <p className="text-amber-700 dark:text-amber-400">
+        테스트에서 전송 보류 {(trial.withheld?.count ?? trial.unresolved_count ?? 0).toLocaleString()}건이
+        발견되었습니다. 사용하면 해당 항목을 제외하고 전송하며, 대상의 기존 값은 유지합니다.{sends}
+      </p>
+    )
+  }
+  return <p>테스트를 통과했습니다.{sends}</p>
 }
 
 export function RecipeVersions({
@@ -208,7 +218,7 @@ export function RecipeVersions({
                       {trial && (
                         <StatusBadge
                           kind="relay_trial"
-                          value={trial.clean ? 'clean' : 'blocked'}
+                          value={recipeVerdict(trial)}
                           className="ml-1"
                         />
                       )}

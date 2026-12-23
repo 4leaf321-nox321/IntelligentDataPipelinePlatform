@@ -10,7 +10,7 @@
  * 실행」 대신 「다시 켜기」 가 선다.
  */
 
-import { render, screen, waitFor, within } from '@testing-library/react'
+import { cleanup, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { MemoryRouter, Route, Routes } from 'react-router-dom'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
@@ -24,10 +24,12 @@ import type {
   RecipeVersion,
   TrendOut,
   ValueTrace,
+  Withheld,
 } from '@/modules/relay/api'
 import { fullReconcile, sampleReconcile, sampleRelations } from '@/modules/relay/fixtures'
 import { ApiError } from '@/shared/api/client'
 import { statusLabel } from '@/shared/components/StatusBadge'
+import { shownDateTime } from '@/shared/lib/datetime'
 
 const relayApi = vi.hoisted(() => ({
   pipeline: vi.fn(),
@@ -68,6 +70,7 @@ const relayApi = vi.hoisted(() => ({
   definitionFile: vi.fn(),
   testDefinition: vi.fn(),
   activateDefinition: vi.fn(),
+  endDefinition: vi.fn(),
   discardDefinition: vi.fn(),
 }))
 const auth = vi.hoisted(() => ({ admin: true }))
@@ -99,6 +102,8 @@ function detail(over: Partial<PipelineDetail> = {}): PipelineDetail {
     late: '',
     definition_label: '파일',
     draft: false,
+    ended: false,
+    overlaps: [],
     types: ['plm_task'],
     relations: ['belongs_to'],
     status: 'pending',
@@ -159,6 +164,8 @@ function detail(over: Partial<PipelineDetail> = {}): PipelineDetail {
         finished_at: '2026-11-04T09:01:00Z',
         summary: '계획을 올렸습니다',
         error: null,
+        retry: 0,
+        follow: 0,
       },
     ],
     target_schema_note: '',
@@ -402,6 +409,32 @@ describe('파이프라인 상세 · 레시피 판', () => {
     expect(relayApi.pipeline).toHaveBeenCalledTimes(2)
   })
 
+  it('시험 — 바꾸지 못한 값은 막지 않고 「전송 보류 있음」, 사용 확인 창도 그렇게 말한다', async () => {
+    relayApi.testRecipe.mockResolvedValue({ ...TRIAL, withheld: HELD_TRIAL })
+    await mount()
+    await userEvent.click(await screen.findByRole('button', { name: '버전 2 테스트' }))
+    expect((await screen.findAllByText('전송 보류 있음'))[0]).toHaveClass('bg-amber-500/10')
+    const box = within(screen.getByTestId('trial-withheld'))
+    expect(box.getByText(/사용 시 전송 보류 예정 7건/)).toBeInTheDocument()
+    expect(box.getByText(/대상의 기존 값 5건은 유지합니다/)).toBeInTheDocument()
+    expect(box.getByTestId('withheld-place')).toHaveTextContent('plm_task · due날짜로 변환할 수 없는 값75미정 (7건)')
+
+    await userEvent.click(screen.getByRole('button', { name: '버전 2 사용' }))
+    const dialog = within(await screen.findByRole('dialog'))
+    expect(dialog.getByText(/전송 보류 7건이 발견되었습니다/)).toBeInTheDocument()
+    expect(dialog.queryByText(/실행이 중단됩니다/)).not.toBeInTheDocument()
+  })
+
+  it('시험 — 변환이 멈추면 막힘이고, 사용하면 실행이 중단된다고 말한다', async () => {
+    relayApi.testRecipe.mockResolvedValue({ version: 2, clean: false, problems: [], error: '열이 없습니다: DUE' })
+    await mount()
+    await userEvent.click(await screen.findByRole('button', { name: '버전 2 테스트' }))
+    expect(await screen.findByText('열이 없습니다: DUE')).toBeInTheDocument()
+    await userEvent.click(screen.getByRole('button', { name: '버전 2 사용' }))
+    const dialog = within(await screen.findByRole('dialog'))
+    expect(dialog.getByText(/사용하면 다음 실행이 중단됩니다/)).toBeInTheDocument()
+  })
+
   it('폐기 — 초안에만 서고, 확인 창을 거쳐 버리고 판 목록을 다시 읽는다', async () => {
     relayApi.discardRecipe.mockResolvedValue({ ...VERSIONS[0], status: 'discarded' })
     await mount()
@@ -447,6 +480,26 @@ describe('파이프라인 상세 · 레시피 판', () => {
     expect(relayApi.recipes).toHaveBeenCalledTimes(1)
   })
 })
+
+/** 시험이 말하는 전송 보류 — 읽지 못한 날짜 일곱(대상에 값이 있던 것 다섯). */
+const HELD_TRIAL: NonNullable<RecipeTrial['withheld']> = {
+  count: 7,
+  unread: 7,
+  conflicts: 0,
+  kept: 5,
+  places: [
+    {
+      owner: 'plm_task',
+      name: 'due',
+      why: '날짜로 변환할 수 없는 값',
+      rows: 7,
+      kinds: 1,
+      more: false,
+      kept: 5,
+      examples: [{ text: '미정', rows: 7 }],
+    },
+  ],
+}
 
 // 정의 판 번호는 레시피 판(2 · 1)과 겹치지 않게 — 「판 2」 가 두 표에 서면 어느 것인지 못 가린다.
 const DEFINITIONS: DefinitionVersion[] = [
@@ -616,6 +669,20 @@ describe('파이프라인 상세 · 정의 판', () => {
     // 레시피 — 레시피 판 시험과 같은 그림, 무엇을 썼나가 제목이다.
     expect(section.getByText('레시피 — 사용 중인 레시피 판 1')).toBeInTheDocument()
     expect(section.getByText('사용 시 전송 예정')).toBeInTheDocument()
+  })
+
+  it('시험 — 레시피가 바꾸지 못한 값은 막지 않는다. 배지와 확인 창이 건수를 말한다', async () => {
+    relayApi.testDefinition.mockResolvedValue({
+      ...CLEAN_TRIAL,
+      recipe: { ...TRIAL, used: '사용 중인 레시피 판 1', clean: false, withheld: HELD_TRIAL },
+    })
+    await mount()
+    await userEvent.click(await screen.findByRole('button', { name: '정의 버전 4 테스트' }))
+    expect((await screen.findAllByText('전송 보류 있음')).length).toBeGreaterThan(0)
+    await userEvent.click(screen.getByRole('button', { name: '정의 버전 4 사용' }))
+    const dialog = within(await screen.findByRole('dialog'))
+    expect(dialog.getByText(/테스트를 통과했습니다/)).toBeInTheDocument()
+    expect(dialog.getByText(/전송 보류 7건이 있습니다/)).toBeInTheDocument()
   })
 
   it('시험에 쓸 레시피를 고르면 그 판으로 바꿔 본다', async () => {
@@ -811,11 +878,16 @@ describe('파이프라인 상세 · 정의 판', () => {
     expect(within(dialog).getByText('사람의 적용 3회 이후')).toBeInTheDocument()
     expect(within(dialog).getByText(/생성 \+ 변경 500건 이하/)).toBeInTheDocument()
     expect(within(dialog).getByText('삭제(사용 중지 · 관계 해제)가 없는 계획만 적용')).toBeInTheDocument()
+    expect(
+      within(dialog).getByText('전송 보류가 마지막 적용보다 100건 이하로 증가한 계획만 적용'),
+    ).toBeInTheDocument()
     expect(within(dialog).getByText('auto_apply: true')).toBeInTheDocument()
   })
 
   it('사용 — max_changes 가 null 이면 건수 제한 없음(빠진 것의 기본 500과 다르다)', async () => {
-    relayApi.definition.mockResolvedValue(bodyOf({ auto_apply: { after_manual: 2, max_changes: null } }))
+    relayApi.definition.mockResolvedValue(
+      bodyOf({ auto_apply: { after_manual: 2, max_changes: null, max_withheld: null } }),
+    )
     await mount()
     await userEvent.click(await screen.findByRole('button', { name: '정의 버전 4 사용' }))
 
@@ -824,6 +896,7 @@ describe('파이프라인 상세 · 정의 판', () => {
       await within(dialog).findByText('대상의 미리 보기에 오류가 없으면 생성 + 변경 건수와 관계없이 적용'),
     ).toBeInTheDocument()
     expect(within(dialog).queryByText(/500건 이하/)).not.toBeInTheDocument()
+    expect(within(dialog).getByText('전송 보류 건수와 관계없이 적용')).toBeInTheDocument()
     expect(within(dialog).getByText(/분할 번들 계획도 차례로 미리 보기 후 적용/)).toBeInTheDocument()
   })
 
@@ -860,6 +933,91 @@ describe('파이프라인 상세 · 정의 판', () => {
     // 켜는 길은 정의 판에 있다.
     expect(await screen.findByRole('button', { name: '정의 버전 4 사용' })).toBeInTheDocument()
     expect(within(panel()).getByText(/초안 4\(사용 중인 버전이 없어 실행되지 않음\)/)).toBeInTheDocument()
+  })
+})
+
+describe('파이프라인 상세 · 사용 종료', () => {
+  const ACTIVE = { definition_label: '버전 3' }
+  const ENDED: Partial<PipelineDetail> = {
+    status: 'ended',
+    status_label: '사용 종료',
+    ended: true,
+    definition_label: '버전 3(사용 종료)',
+    jobs: [],
+  }
+
+  beforeEach(() => {
+    vi.clearAllMocks()
+    auth.admin = true
+    relayApi.pipeline.mockResolvedValue(detail(ACTIVE))
+    relayApi.recipes.mockResolvedValue(VERSIONS)
+    relayApi.definitions.mockResolvedValue(DEFINITIONS)
+    relayApi.definition.mockResolvedValue(bodyOf())
+  })
+
+  it('사용 중인 버전에만 서고, 무엇이 멈추고 무엇이 남는지 말한 뒤 종료하고 다시 읽는다', async () => {
+    relayApi.endDefinition.mockResolvedValue({ ...DEFINITIONS[1], status: 'retired' })
+    await mount()
+    await screen.findByText('버전 4')
+    expect(screen.queryByRole('button', { name: '정의 버전 4 사용 종료' })).not.toBeInTheDocument()
+    await userEvent.click(screen.getByRole('button', { name: '정의 버전 3 사용 종료' }))
+
+    const dialog = within(await screen.findByRole('dialog'))
+    expect(dialog.getByText('정의 버전 3 사용 종료')).toBeInTheDocument()
+    expect(dialog.getByText(/실행, 대조, 푸시 수신이 중단됩니다/)).toBeInTheDocument()
+    expect(dialog.getByText(/대상에 전송한 데이터는 그대로 남습니다/)).toBeInTheDocument()
+    // 적용을 기다리는 계획은 종료하면 여기서 적용할 수 없다.
+    expect(dialog.getByText(/적용 대기 중인 계획이 있습니다/)).toBeInTheDocument()
+    await userEvent.click(dialog.getByRole('button', { name: '사용 종료' }))
+
+    await waitFor(() => expect(relayApi.endDefinition).toHaveBeenCalledWith('plm-tasks', 3))
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument())
+    expect(relayApi.definitions).toHaveBeenCalledTimes(2)
+    expect(relayApi.pipeline).toHaveBeenCalledTimes(2)
+  })
+
+  it('작업이 도는 중이면 서버가 거절한다 — 창을 닫지 않고 까닭을 보인다', async () => {
+    relayApi.pipeline.mockResolvedValue(detail({ ...ACTIVE, state: {} }))
+    relayApi.endDefinition.mockRejectedValue(
+      new ApiError(409, {
+        error: { code: 'DRL-RELAY-0043', message: '작업이 끝난 후 사용을 종료하세요.' },
+      }),
+    )
+    await mount()
+    await userEvent.click(await screen.findByRole('button', { name: '정의 버전 3 사용 종료' }))
+    const dialog = within(await screen.findByRole('dialog'))
+    expect(dialog.queryByText(/적용 대기 중인 계획이 있습니다/)).not.toBeInTheDocument()
+    await userEvent.click(dialog.getByRole('button', { name: '사용 종료' }))
+    expect(await dialog.findByText(/작업이 끝난 후 사용을 종료하세요/)).toBeInTheDocument()
+    expect(relayApi.pipeline).toHaveBeenCalledTimes(1)
+  })
+
+  it('종료한 것은 그렇다고 말하고, 실행 · 대조 · 미해결 처리함 대신 다시 사용하는 길만 둔다', async () => {
+    relayApi.pipeline.mockResolvedValue(detail(ENDED))
+    relayApi.definitions.mockResolvedValue([{ ...DEFINITIONS[1], status: 'retired' }])
+    await mount()
+    expect(
+      screen.getByText('사용을 종료한 파이프라인 — 정의 버전을 다시 사용해야 실행됩니다'),
+    ).toBeInTheDocument()
+    expect(screen.queryByText(/초안 파이프라인/)).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /즉시 실행/ })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: '대조' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('heading', { name: '미해결 처리함' })).not.toBeInTheDocument()
+    expect(relayApi.unresolved).not.toHaveBeenCalled()
+    expect(within(panel()).getByText('버전 3(사용 종료, 실행되지 않음)')).toBeInTheDocument()
+
+    await userEvent.click(await screen.findByRole('button', { name: '정의 버전 3 사용' }))
+    const dialog = within(await screen.findByRole('dialog'))
+    expect(dialog.getByText(/이 파이프라인은 사용을 종료한 상태입니다/)).toBeInTheDocument()
+    expect(dialog.queryByText(/현재 사용 중인 정의/)).not.toBeInTheDocument()
+  })
+
+  it('타입 겹침 — 다른 파이프라인이 같은 타입을 채우면 맨 위에서 말한다', async () => {
+    const said = 'plm_task 타입은 plm-tasks-old 파이프라인이 같은 대상에 이미 전송합니다.'
+    relayApi.pipeline.mockResolvedValue(detail({ ...ACTIVE, overlaps: [said] }))
+    await mount()
+    expect(screen.getByText(/^타입 겹침 — 다른 파이프라인이/)).toBeInTheDocument()
+    expect(screen.getByText(said)).toBeInTheDocument()
   })
 })
 
@@ -1122,6 +1280,8 @@ describe('파이프라인 상세 · 대조', () => {
             finished_at: '2026-11-05T03:10:10Z',
             summary: '[planned] 대상과 어긋남 2건 보정 계획: 고침 2',
             error: null,
+            retry: 0,
+            follow: 0,
           },
           {
             id: 'job-r1',
@@ -1131,6 +1291,8 @@ describe('파이프라인 상세 · 대조', () => {
             finished_at: '2026-11-05T03:05:10Z',
             summary: '[drift] 대상과 어긋남 2건(빠짐 1 · 다름 1) — 기준 객체 9건.',
             error: null,
+            retry: 0,
+            follow: 0,
           },
         ],
       }),
@@ -1181,9 +1343,9 @@ describe('파이프라인 상세 · 값의 출처', () => {
     recipe_basis: '기준 실행의 레시피',
     note: '2행에서 모음',
     fields: [
-      { name: 'key', rule: '열 TASK_CODE', columns: ['TASK_CODE'], value: 'T200', seen: [{ value: 'T200', rows: [2, 3] }] },
-      { name: 'label', rule: '열 TASK_NAME', columns: ['TASK_NAME'], value: '알파 1차 개발', seen: [{ value: '알파 1차 개발', rows: [2, 3] }] },
-      { name: 'due', rule: '열 DUE · 날짜로', columns: ['DUE'], value: '2026-08-01', seen: [{ value: '2026.8.1', rows: [2, 3] }] },
+      { name: 'key', rule: '열 TASK_CODE', columns: ['TASK_CODE'], value: 'T200', kept: '', seen: [{ value: 'T200', rows: [2, 3] }] },
+      { name: 'label', rule: '열 TASK_NAME', columns: ['TASK_NAME'], value: '알파 1차 개발', kept: '', seen: [{ value: '알파 1차 개발', rows: [2, 3] }] },
+      { name: 'due', rule: '열 DUE · 날짜로', columns: ['DUE'], value: '2026-08-01', kept: '', seen: [{ value: '2026.8.1', rows: [2, 3] }] },
     ],
     rows: [
       { row: 2, values: { TASK_CODE: 'T200', TASK_NAME: '알파 1차 개발', DUE: '2026.8.1' } },
@@ -1222,6 +1384,20 @@ describe('파이프라인 상세 · 값의 출처', () => {
     expect(box.getByText(/기준 실행의 원천 표 · 2행 · 변환기: 2행에서 모음/)).toBeInTheDocument()
     expect(box.getByText('M-0001')).toBeInTheDocument()
     expect(box.queryByText(/현재 기준 출력을 적용하기 전의 대조입니다/)).not.toBeInTheDocument()
+  })
+
+  it('변환하지 못해 보내지 않은 속성은 기준 값이 대상에 둔 것이라고 말한다', async () => {
+    const kept = '날짜로 변환할 수 없는 값'
+    relayApi.trace.mockResolvedValue({
+      ...TRACE,
+      fields: TRACE.fields.map((one) => (one.name === 'due' ? { ...one, kept } : one)),
+    })
+    await mount('/relay/pipelines/plm-tasks?trace_type=plm_task&trace_key=T200')
+    const box = within(await screen.findByTestId('value-trace-result'))
+    expect(box.getByTestId('trace-field-due')).toHaveTextContent(
+      `2026-08-01전송 보류: ${kept}. 대상의 기존 값을 유지합니다.`,
+    )
+    expect(box.getByTestId('trace-field-label')).not.toHaveTextContent('전송 보류')
   })
 
   it('주소의 trace_type · trace_key 로 바로 그 값의 출처를 조회한다 — SP 이력의 「원천에서 추적」', async () => {
@@ -1652,3 +1828,176 @@ describe('보낸 것 걷어내기', () => {
     expect(within(dialog).queryByLabelText(/이전에 사용 중지로 회수한 객체/)).not.toBeInTheDocument()
   })
 })
+
+describe('전송 보류 · 자동 재시도', () => {
+  const HELD: Withheld = {
+    at: '2026-12-23T01:00:00Z',
+    run: 'runs/20261223T010000000000Z',
+    count: 45,
+    before: 3,
+    unread: 41,
+    conflicts: 1,
+    refused: 3,
+    kept: 40,
+    awaiting: 0,
+    follows: false,
+    examples_hidden: false,
+    places: [
+      {
+        owner: 'plm_task',
+        name: 'kind',
+        why: '값 매핑에 없는 값',
+        rows: 41,
+        kinds: 7,
+        more: false,
+        kept: 40,
+        examples: [{ text: '새 코드', rows: 30 }],
+      },
+      { owner: '관계 plm_task_of', name: 'dst', why: '값 충돌', rows: 1, kinds: 0, more: false, kept: 0, examples: [] },
+    ],
+    refusals: [
+      {
+        owner: 'plm_task',
+        gone: false,
+        rows: 3,
+        examples: [{ key: 'T-9', why: '이름이 비어 있습니다' }],
+      },
+    ],
+  }
+  const box = () => within(screen.getByRole('heading', { name: /^전송 보류/ }).closest('section')!)
+
+  beforeEach(() => {
+    vi.clearAllMocks()
+    auth.admin = true
+    relayApi.pipeline.mockResolvedValue(detail({ withheld: HELD }))
+    relayApi.recipes.mockResolvedValue(VERSIONS)
+    relayApi.definitions.mockResolvedValue([])
+  })
+
+  it('보내지 않은 것을 속성 · 사유마다, 대상이 거부한 행은 대상의 응답과 함께 늘어놓는다', async () => {
+    await mount()
+    expect(screen.getByRole('heading', { name: '전송 보류 45건(마지막 적용 이후 42건 증가)' })).toBeInTheDocument()
+    expect(box().getByText(/변환하지 못한 값 41건 · 값 충돌 1건/)).toHaveTextContent('(대상 값 유지 40건)')
+    const [kind, edge] = box().getAllByTestId('withheld-place')
+    expect(kind).toHaveTextContent('plm_task · kind값 매핑에 없는 값4140새 코드 (30건)외 6개 값')
+    expect(edge).toHaveTextContent('관계 plm_task_of · 도착값 충돌1——')
+    expect(box().getByTestId('withheld-refusal')).toHaveTextContent('plm_task생성 · 변경3T-9 이름이 비어 있습니다외 2건')
+    expect(box().getByText(/레시피 버전에서 값 매핑/)).toBeInTheDocument()
+  })
+
+  it('관리자가 아니면 원천의 예시 값 자리에 그렇다고 말한다', async () => {
+    auth.admin = false
+    const places = HELD.places!.map((one) => ({ ...one, examples: [] }))
+    relayApi.pipeline.mockResolvedValue(detail({ withheld: { ...HELD, places, examples_hidden: true } }))
+    await mount()
+    expect(box().getAllByText('관리자 전용')).toHaveLength(2)
+    expect(box().queryByText(/레시피 버전에서 값 매핑/)).not.toBeInTheDocument()
+  })
+
+  it('대상에 없는 객체를 기다리는 것은 언제 다시 보내는지 말한다 — 실행 주기가 없으면 사람이 돌린다', async () => {
+    relayApi.pipeline.mockResolvedValue(detail({ withheld: { ...HELD, awaiting: 1200, follows: true } }))
+    await mount()
+    expect(screen.getByTestId('withheld-awaiting')).toHaveTextContent(
+      '이 중 1,200건은 대상에 없는 객체를 참조합니다. 그 객체를 전송하는 파이프라인의 계획이 적용되면 이 파이프라인을 자동으로 한 번 더 실행합니다(후속 실행).',
+    )
+    cleanup()
+    relayApi.pipeline.mockResolvedValue(detail({ withheld: { ...HELD, awaiting: 2, follows: false } }))
+    await mount()
+    expect(screen.getByTestId('withheld-awaiting')).toHaveTextContent('적용한 후 이 파이프라인을 다시 실행하세요.')
+  })
+
+  it('보류한 것이 없으면 아무 말도 하지 않는다', async () => {
+    relayApi.pipeline.mockResolvedValue(detail({ withheld: null }))
+    await mount()
+    expect(screen.queryByRole('heading', { name: /^전송 보류/ })).not.toBeInTheDocument()
+  })
+
+  it('이력은 실행의 전송 보류 건수를, 작업은 몇 번째 재시도인지 적고 다음 재시도 시각을 말한다', async () => {
+    const at = '2026-12-23T01:50:00Z'
+    relayApi.pipeline.mockResolvedValue(
+      detail({
+        status: 'failed',
+        retry: { number: 2, of: 3, at },
+        history: [
+          { at: '2026-12-23T01:00:00Z', event: 'planned', job_id: 'p-1', ok: true, withheld: 45 },
+          { at: '2026-12-22T01:00:00Z', event: 'applied', job_id: 'p-0', refused: 2 },
+        ],
+        jobs: [
+          {
+            id: 'job-9',
+            kind: 'relay_run',
+            status: 'failed',
+            created_at: '2026-12-23T01:10:00Z',
+            finished_at: '2026-12-23T01:20:00Z',
+            summary: '',
+            error: '원천에 연결할 수 없습니다',
+            retry: 1,
+            follow: 0,
+          },
+        ],
+      }),
+    )
+    await mount()
+    expect(screen.getByText('전송 보류 45건')).toBeInTheDocument()
+    expect(screen.getByText('대상이 거부한 행 2건 제외')).toBeInTheDocument()
+    expect(screen.getByText('실행 · 자동 재시도 1')).toBeInTheDocument()
+    expect(screen.getByText('자동 재시도').closest('div')).toHaveTextContent(
+      `${shownDateTime(at)} 예정(2/3회)`,
+    )
+  })
+
+  it('기준 출력을 버리거나 줄인 것도 이력에 이름과 까닭으로 남는다', async () => {
+    const at = '2026-12-23T01:00:00Z'
+    relayApi.pipeline.mockResolvedValue(
+      detail({
+        history: [
+          { at, event: 'released', reasons: ['mes_lot 타입은 mes-new 파이프라인이 전송하는 타입입니다.'] },
+          { at, event: 'target_changed', reasons: ['파이프라인의 대상이 변경되었습니다(가 → 나).'] },
+          { at, event: 'seen_applied' },
+          { at, event: 'discarded', job_id: 'p-7' },
+        ],
+      }),
+    )
+    await mount()
+    const list = screen.getByRole('heading', { name: '실행 이력' }).closest('section')!.querySelector('ul')!
+    const rows = Array.from(list.children).map((one) => one.textContent ?? '')
+    expect(rows[0]).toMatch(/기준 출력 제외.*mes-new 파이프라인이 전송하는/)
+    expect(rows[1]).toMatch(/대상 변경.*변경되었습니다/)
+    expect(rows[2]).toMatch(/적용 확인/)
+    expect(rows[3]).toMatch(/대기 계획 취소/)
+  })
+
+  it('다른 파이프라인의 적용 뒤에 다시 돈 작업은 후속 실행이라고 적는다', async () => {
+    const job = detail().jobs[0]
+    relayApi.pipeline.mockResolvedValue(
+      detail({
+        schedule_label: '매주 월·금 01:00',
+        jobs: [
+          { ...job, id: 'job-3', follow: 2, retry: 1 },
+          { ...job, id: 'job-2', follow: 1 },
+        ],
+      }),
+    )
+    await mount()
+    expect(screen.getByText('실행 · 후속 실행 1')).toBeInTheDocument()
+    expect(screen.getByText('실행 · 후속 실행 2 · 자동 재시도 1')).toBeInTheDocument()
+    expect(screen.getByText('실행 주기').closest('div')).toHaveTextContent('매주 월·금 01:00')
+  })
+
+  it('담당자 — 누가 알림을 받는지 상세에 선다. 바꾸는 단추는 시스템 관리자에게만', async () => {
+    const owner = { id: 'u7', name: '김담당', department: '시험팀', active: true, admin: false }
+    relayApi.pipeline.mockResolvedValue(detail({ owners: [owner] }))
+    await mount()
+    const fact = () => screen.getByText('담당자').closest('div')
+    expect(fact()).toHaveTextContent('김담당시험팀(시스템 관리자에게도 함께 알림)')
+    expect(screen.getByRole('button', { name: '담당자 변경' })).toBeInTheDocument()
+
+    cleanup()
+    auth.admin = false
+    relayApi.pipeline.mockResolvedValue(detail())
+    await mount()
+    expect(fact()).toHaveTextContent('미지정(시스템 관리자 전원에게 알림)')
+    expect(screen.queryByRole('button', { name: '담당자 변경' })).not.toBeInTheDocument()
+  })
+})
+

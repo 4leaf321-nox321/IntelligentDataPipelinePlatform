@@ -21,6 +21,10 @@ ExecStart=/usr/bin/apptainer exec \
     @@INSTALL_DIR@@/app.sif \
     sh -c 'cd /opt/app/backend && /opt/app/venv/bin/python scripts/relay_due.py'
 
+# **걸린 바퀴를 끊는다.** oneshot 은 기본이 「끝날 때까지」 라, 한 번이 걸리면(공유 폴더 · DB 응답 없음)
+# 그 뒤의 차례가 모두 밀린다 — 끊으면 5분 뒤 새로 시작한다. 보통은 몇 초, 대상이 많아도 1~2분이다.
+TimeoutStartSec=15min
+
 NoNewPrivileges=true
 ProtectSystem=full
 ProtectHome=false

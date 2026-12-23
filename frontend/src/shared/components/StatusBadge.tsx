@@ -156,7 +156,7 @@ const RELAY_PIPELINE: Record<string, { label: string; tone: Tone }> = {
   ok: { label: '정상', tone: 'good' },
   // **적용 대기는 나쁨이 아니라 주의다** — 사람이 계획을 읽고 적용하면 된다.
   pending: { label: '적용 대기', tone: 'warn' },
-  // 멈춤은 계획에 오류가 있거나 레시피에 미해결이 있다 — 고치기 전엔 흐르지 않지만 사고는 아니다.
+  // 멈춤은 계획에 오류가 있거나 받기 점검이 멈췄다 — 고치기 전엔 흐르지 않지만 사고는 아니다.
   blocked: { label: '중단', tone: 'warn' },
   // 늦음은 데이터가 흐르지 않는다는 뜻이다 — 작업 워커가 멈췄거나 실행이 걸렸다. 실패와 같은 무게.
   late: { label: '지연', tone: 'bad' },
@@ -168,6 +168,8 @@ const RELAY_PIPELINE: Record<string, { label: string; tone: Tone }> = {
   draft: { label: '초안(미사용)', tone: 'neutral' },
   // 보낸 것을 걷어내고 멈췄다 — 사람이 고른 일이라 사고는 아니지만, 다시 켜기 전엔 흐르지 않는다.
   stopped: { label: '회수 후 중지', tone: 'warn' },
+  // 사람이 사용을 종료했다 — 보낸 것은 대상에 남고, 버전을 다시 사용하면 이어서 돈다.
+  ended: { label: '사용 종료', tone: 'neutral' },
 }
 
 /** 중계의 대상 SP — 지금 닿나. */
@@ -178,6 +180,8 @@ const RELAY_TARGET: Record<string, { label: string; tone: Tone }> = {
   mismatch: { label: '다른 인스턴스', tone: 'warn' },
   // 초안만 보내는 대상 — 사람이 정의를 사용하기 전에는 서버가 그 주소에 묻지 않는다(울타리).
   draft: { label: '미확인(초안)', tone: 'neutral' },
+  // 사용을 종료한 파이프라인만 보내던 대상 — 그 주소에 더 묻지 않는다.
+  ended: { label: '미확인(사용 종료)', tone: 'neutral' },
 }
 
 /** 중계 레시피 · 정의의 판 — AI(MCP)가 초안을 짓고 사람이 켠다. 둘이 같은 말을 쓴다. */
@@ -191,9 +195,11 @@ const RELAY_VERSION: Record<string, { label: string; tone: Tone }> = {
   discarded: { label: '폐기', tone: 'neutral' },
 }
 
-/** 레시피 · 정의 판의 시험 — 미해결 없이 다 바뀌었나, 원천 · 대상에 닿았나. */
+/** 레시피 · 정의 판의 시험 — 다 바뀌었나, 원천 · 대상에 닿았나. */
 const RELAY_TRIAL: Record<string, { label: string; tone: Tone }> = {
   clean: { label: '통과', tone: 'good' },
+  // 켜면 돈다 — 바꾸지 못한 것만 보내지 않고 남긴다. 켜기 전에 읽어 볼 것이라 주의다.
+  withheld: { label: '전송 보류 있음', tone: 'warn' },
   // 켜면 그 실행이 멈춘다 — 멎은 것의 색.
   blocked: { label: '실패', tone: 'bad' },
   // 정의는 닿는데 바꿔 볼 레시피가 없다 — 켜도 레시피 판을 켜기 전에는 안 돈다. 사고는 아니다.
@@ -211,6 +217,14 @@ const RELAY_RECONCILE: Record<string, { label: string; tone: Tone }> = {
   problem: { label: '대조 실패', tone: 'warn' },
 }
 
+/** 전송 보류 — 마지막 실행이 보내지 않고 남긴 것. 건수는 배지 옆 글이 말한다(`WithheldBadge`). */
+const RELAY_WITHHELD: Record<string, { label: string; tone: Tone }> = {
+  // 마지막 적용 뒤 늘었다 — 원천의 표기가 바뀌었거나 대상이 새로 거부했다. 사람이 볼 일이다.
+  grown: { label: '전송 보류', tone: 'warn' },
+  // 늘 있던 만큼이다 — 알고 적용했다.
+  steady: { label: '전송 보류', tone: 'neutral' },
+}
+
 /** 정의 판 시험의 원천 — 그 판의 어댑터로 받아 봤나. */
 const RELAY_SOURCE: Record<string, { label: string; tone: Tone }> = {
   ok: { label: '수신 성공', tone: 'good' },
@@ -224,6 +238,14 @@ const RELAY_SECRET: Record<string, { label: string; tone: Tone }> = {
   server: { label: '서버 설정', tone: 'good' },
   // **비어 있음은 멎은 것이다** — 그 비밀을 쓰는 원천 · 대상에 닿지 못한다.
   missing: { label: '미입력', tone: 'bad' },
+}
+
+/** 인증 정보의 만료(`relay/expiry.py` 의 `stage`) — 멀었거나 모르면 배지가 없다. */
+const RELAY_EXPIRY: Record<string, { label: string; tone: Tone }> = {
+  soon: { label: '만료 예정', tone: 'warn' },
+  // **만료 · 거부는 멎은 것이다** — 그 인증 정보를 쓰는 실행이 모두 실패한다.
+  expired: { label: '만료됨', tone: 'bad' },
+  rejected: { label: '거부됨', tone: 'bad' },
 }
 
 /** 작업(`jobs`)의 상태 — 말은 `modules/jobs/api` 의 STATUS_LABEL 과 같다. */
@@ -240,12 +262,14 @@ const TABLES = {
   job: JOB,
   relay_pipeline: RELAY_PIPELINE,
   relay_definition: RELAY_VERSION,
+  relay_expiry: RELAY_EXPIRY,
   relay_recipe: RELAY_VERSION,
   relay_reconcile: RELAY_RECONCILE,
   relay_secret: RELAY_SECRET,
   relay_source: RELAY_SOURCE,
   relay_target: RELAY_TARGET,
   relay_trial: RELAY_TRIAL,
+  relay_withheld: RELAY_WITHHELD,
   delegation: DELEGATION,
   explode: EXPLODE,
   lineage: LINEAGE,

@@ -93,7 +93,7 @@ describe('새 연결의 입력', () => {
       source: 'mes',
       system: '',
       target: { name: '제조 허브', server: 'http://hub/', token_env: 'HUB_TOKEN' },
-      schedule: { kind: 'daily', at: '01:30', minutes: '60' },
+      schedule: { daily_at: '01:30' },
     }
     const body = definitionOf(meta, { kind: 'rest' })
     expect(body).toMatchObject({
@@ -103,9 +103,7 @@ describe('새 연결의 입력', () => {
       target: { server: 'http://hub', token_env: 'HUB_TOKEN' },
       schedule: { daily_at: '01:30' },
     })
-    expect(definitionOf({ ...meta, schedule: { ...meta.schedule, kind: 'manual' } }, {})).not.toHaveProperty(
-      'schedule',
-    )
+    expect(definitionOf({ ...meta, schedule: undefined }, {})).not.toHaveProperty('schedule')
     expect(recipeOf('mes_lot', 'LOT_ID', '', { made_on: 'MADE', qty: 'QTY', skip: '' }, new Set(['made_on']))).toEqual({
       format: 'sp-table/1',
       title: 'mes_lot(새 연결)',
@@ -143,7 +141,6 @@ describe('새 연결의 입력', () => {
       source: 'mes',
       system: '',
       target: { name: '허브', server: 'http://hub', token_env: 'HUB_TOKEN' },
-      schedule: { kind: 'manual', at: '', minutes: '' },
     }
     expect(definitionOf(meta, { kind: 'rest' }, key?.computed).computed).toEqual({
       RELAY_KEY: { template: '{LOT_ID}|{STEPS_SEQ}' },

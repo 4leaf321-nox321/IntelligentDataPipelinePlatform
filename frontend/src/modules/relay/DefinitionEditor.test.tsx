@@ -130,6 +130,36 @@ describe('정의 편집', () => {
     expect(onSaved).toHaveBeenCalledWith({ version: 5, problems: [] })
   })
 
+  it('실행 주기 — 시각을 여럿, 요일을 골라 정의의 schedule 로 저장한다', async () => {
+    await mount()
+    await screen.findByLabelText('path')
+    expect(screen.getByRole('combobox', { name: '실행 주기' })).toHaveValue('daily')
+    expect(screen.getByLabelText('실행 시각 1')).toHaveValue('01:00')
+    // 시각이 하나면 지울 수 없다 — 돌지 않게 하려면 「수동」 이다.
+    expect(screen.queryByRole('button', { name: '실행 시각 1 삭제' })).not.toBeInTheDocument()
+    await userEvent.click(screen.getByRole('button', { name: '시각 추가' }))
+    await userEvent.type(screen.getByLabelText('실행 시각 2'), '13:30')
+    await userEvent.click(screen.getByLabelText('실행 요일 금'))
+    await userEvent.click(screen.getByLabelText('실행 요일 월'))
+    await userEvent.type(screen.getByLabelText('정의 메모'), '평일 두 번')
+    await userEvent.click(screen.getByRole('button', { name: '초안 저장' }))
+    await waitFor(() => expect(relayApi.saveDefinition).toHaveBeenCalledTimes(1))
+    expect(relayApi.saveDefinition.mock.calls[0][1].schedule).toEqual({
+      daily_at: ['01:00', '13:30'],
+      weekdays: ['mon', 'fri'],
+    })
+
+    await userEvent.click(screen.getByRole('button', { name: '실행 시각 1 삭제' }))
+    await userEvent.click(screen.getByLabelText('실행 요일 금'))
+    await userEvent.click(screen.getByLabelText('실행 요일 월'))
+    await userEvent.click(screen.getByRole('button', { name: '초안 저장' }))
+    await waitFor(() => expect(relayApi.saveDefinition).toHaveBeenCalledTimes(2))
+    expect(relayApi.saveDefinition.mock.calls[1][1].schedule).toEqual({ daily_at: '13:30' })
+
+    await userEvent.selectOptions(screen.getByRole('combobox', { name: '실행 주기' }), 'manual')
+    expect(screen.queryByLabelText('실행 요일 월')).not.toBeInTheDocument()
+  })
+
   it('대조 주기 — 매주 고른 요일 · 시각을 정의의 reconcile 로 저장하고, 사용 안 함은 false', async () => {
     await mount()
     await screen.findByLabelText('path')

@@ -6,7 +6,8 @@
  * 점선 테두리다 — 상세의 「정의 판」 에서 켜기 전까지 안 돈다.
  *
  * 마지막 대조에서 대상과 어긋났으면 이름 곁에 「어긋남 N건」 을 단다(`DriftBadge`) — 테두리는 실행의
- * 상태 그대로다(대조는 흐름을 멈추지 않는다). 대조 시각은 풍선 도움말이 말한다.
+ * 상태 그대로다(대조는 흐름을 멈추지 않는다). 대조 시각은 풍선 도움말이 말한다. 어긋나지 않았고 전송 보류가 마지막
+ * 적용 이후 늘었으면 그 자리에 「전송 보류 N건」 을 단다(`WithheldBadge`) — 둘을 나란히 두면 이름이 밀려난다.
  *
  * 타입은 이름 한 줄과 마지막 실행에서 보낸 건수만 싣는 작은 칸이다(대상 이름은 선이 말한다). 타입이 많은
  * 대상은 「타입 N개」 하나로 접혀 있고 누르면 펼친다(`fold.ts` — 화면의 말은 「타입 표시 · 타입 숨김」).
@@ -20,10 +21,12 @@ import type { Node, NodeProps } from '@xyflow/react'
 import { ChevronDown, ChevronRight, ExternalLink, Pencil } from 'lucide-react'
 import { Link } from 'react-router-dom'
 
-import { pipelineDetailOf } from '@/modules/relay/api'
+import { driftOf, pipelineDetailOf, withheldLine, withheldOf } from '@/modules/relay/api'
 import type { MapNode } from '@/modules/relay/api'
+import { ENDED } from '@/modules/relay/board'
 import { DriftBadge, driftTitle } from '@/modules/relay/DriftBadge'
 import { foldOf } from '@/modules/relay/fold'
+import { WithheldBadge } from '@/modules/relay/WithheldBadge'
 import { StatusBadge, statusTone } from '@/shared/components/StatusBadge'
 import type { StatusKind, Tone } from '@/shared/components/StatusBadge'
 import { cn } from '@/shared/lib/utils'
@@ -95,6 +98,7 @@ export function RelayNodeCard({ data }: NodeProps<RelayFlowNode>) {
   const node = data.node
   if (node.kind === 'type') return <TypeChip node={node} sent={data.sent} />
   const statusKind = statusKindOf(node.kind)
+  const drift = driftOf(node)
   const pending = node.kind === 'pipeline' ? pipelineDetailOf(node) : null
   const planLink = node.status === 'pending' ? pending?.pending_link : ''
   const beyond = node.kind === 'downstream'
@@ -106,6 +110,7 @@ export function RelayNodeCard({ data }: NodeProps<RelayFlowNode>) {
     pending?.late ? `지연: ${pending.late}` : '',
     ...(pending?.held ?? []).map((reason) => `수신 검증 중단: ${reason}`),
     driftTitle(node),
+    withheldLine(withheldOf(node)),
   ]
     .filter(Boolean)
     .join('\n')
@@ -120,8 +125,10 @@ export function RelayNodeCard({ data }: NodeProps<RelayFlowNode>) {
         node.kind === 'pipeline' && 'hover:bg-muted/50 border-2',
         // 원천 시스템 · 대상은 클릭하면 그 경로만 표시한다(지도의 초점 보기).
         (node.kind === 'system' || node.kind === 'target') && 'hover:bg-muted/50 cursor-pointer',
-        // 초안은 아직 안 돈다 — 선처럼 테두리도 점선으로.
-        node.kind === 'pipeline' && node.status === 'draft' && 'border-dashed',
+        // 초안 · 사용 종료는 안 돈다 — 선처럼 테두리도 점선으로.
+        node.kind === 'pipeline' &&
+          (node.status === 'draft' || node.status === ENDED) &&
+          'border-dashed',
         beyond && 'bg-muted/30 text-muted-foreground border-dashed shadow-none',
         renamable && 'hover:bg-muted/60 cursor-pointer',
       )}
@@ -142,7 +149,7 @@ export function RelayNodeCard({ data }: NodeProps<RelayFlowNode>) {
             <p className="min-w-0 truncate text-sm font-medium">{node.label}</p>
           )}
           {renamable && <Pencil className="size-3 shrink-0 opacity-60" aria-label="표시 이름 변경" />}
-          <DriftBadge node={node} />
+          {drift.drift || drift.problem ? <DriftBadge node={node} /> : <WithheldBadge node={node} grownOnly />}
         </div>
         {node.sub && <p className="text-muted-foreground truncate text-xs">{node.sub}</p>}
       </div>

@@ -3,16 +3,18 @@
  * 상태 · 대조(대상에 지금 있는 것과 기준) · 값의 출처(거꾸로 보기) · 실행 이력 · 최근 작업, 그리고 시스템 관리자의 「지금
  * 실행」 · 「적용」 · 「대조」 · 정의 판 · 레시피 판.
  *
- * 초안(AI 가 지은 정의 판이 아직 안 켜진 새 파이프라인)은 돌지 않는다 — 맨 위에 그렇게 적고, 실행
- * 단추 대신 정의 판으로 보낸다.
+ * 초안(AI 가 지은 정의 판이 아직 안 켜진 새 파이프라인)과 사용을 종료한 것은 돌지 않는다 — 맨 위에
+ * 그렇게 적고, 실행 단추 대신 정의 판으로 보낸다. 다른 파이프라인이 같은 대상의 같은 타입을 채우면(타입
+ * 겹침) 그것도 맨 위에 — 서로의 데이터를 사용 중지한다.
  *
  * 비밀은 안 나온다 — 대상 토큰은 **환경 변수 이름**만 보인다(값은 서버가 풀어 쓴다).
  *
  * 자동 적용(타이머의 실행이 기준을 넘은 계획을 사람 없이 적용)은 사실 목록에 기준과 함께 적는다 —
  * 꺼진 것이 기본이라 「끔」 은 흐리게. 받기 점검(대량 삭제 · 빈 칸이면 멈춤)도 그 곁에 기준을 적는다.
  *
- * 미해결 작업함(시스템 관리자) — 미해결로 멈춘 실행의 참조에 대상의 키를 선택해 레시피 판 초안(relay
- * 사전)으로 저장한다. 저장하면 레시피 판 목록을 새로 읽는다.
+ * 전송 보류 — 마지막 실행이 보내지 않고 남긴 것이 있을 때만(`WithheldSection`). 그 바로 아래 미해결
+ * 작업함(시스템 관리자)에서 참조에 대상의 키를 선택해 레시피 판 초안(relay 사전)으로 저장한다. 저장하면
+ * 레시피 판 목록을 새로 읽는다.
  *
  * **늦음**(일정대로라면 끝났어야 할 실행이 끝나지 않음)은 맨 위에 까닭과 함께 — 실패도 멈춤도
  * 아니라서 이력에는 아무 줄도 생기지 않는다. 실행 추이(그림)는 그림 라이브러리를 이 화면에서만 받게
@@ -22,10 +24,11 @@
 import { lazy, Suspense, useState } from 'react'
 import { useParams, useSearchParams } from 'react-router-dom'
 
-import { relayApi } from '@/modules/relay/api'
+import { relayApi, stateOf } from '@/modules/relay/api'
 import type { PipelineDetail } from '@/modules/relay/api'
 import { DefinitionVersions } from '@/modules/relay/DefinitionVersions'
 import { LineageTable } from '@/modules/relay/LineageTable'
+import { OwnersLine } from '@/modules/relay/Owners'
 import { PipelineActions } from '@/modules/relay/PipelineActions'
 import { Fact, PipelineHistory, PipelineJobs, PipelineState } from '@/modules/relay/PipelineRuns'
 import { ReconcileSection } from '@/modules/relay/ReconcileSection'
@@ -33,6 +36,7 @@ import { RecipeVersions } from '@/modules/relay/RecipeVersions'
 import { UnresolvedInbox } from '@/modules/relay/UnresolvedInbox'
 import { ValueTraceSection } from '@/modules/relay/ValueTrace'
 import type { TraceRequest } from '@/modules/relay/ValueTrace'
+import { WithheldSection } from '@/modules/relay/WithheldSection'
 import { useAuth } from '@/shared/auth/AuthContext'
 import { isSystemAdmin } from '@/shared/auth/roles'
 import { ErrorNotice } from '@/shared/components/ErrorNotice'
@@ -65,6 +69,8 @@ function VersionPanels({
         slug={detail.slug}
         definitionLabel={detail.definition_label}
         draft={detail.draft}
+        ended={detail.ended}
+        waiting={Boolean(stateOf(detail).pending)}
         recipes={recipes.data ?? []}
         onChanged={onChanged}
       />
@@ -145,6 +151,29 @@ export default function PipelineDetailPage() {
           </AlertDescription>
         </Alert>
       )}
+      {data.ended && (
+        <Alert className="border-dashed">
+          <AlertTitle>사용을 종료한 파이프라인 — 정의 버전을 다시 사용해야 실행됩니다</AlertTitle>
+          <AlertDescription>
+            실행, 대조, 푸시 수신이 중단되었습니다. 대상에 전송한 데이터는 그대로 남아 있습니다.{' '}
+            {admin
+              ? '다시 실행하려면 아래 [정의 버전]에서 버전을 사용하세요.'
+              : '시스템 관리자가 정의 버전을 다시 사용하면 이어서 실행됩니다.'}
+          </AlertDescription>
+        </Alert>
+      )}
+      {(data.overlaps ?? []).length > 0 && (
+        <Alert className="border-amber-500/40 bg-amber-500/5">
+          <AlertTitle>타입 겹침 — 다른 파이프라인이 같은 대상의 같은 타입에 전송합니다</AlertTitle>
+          <AlertDescription>
+            <ul className="list-disc pl-4">
+              {data.overlaps!.map((one) => (
+                <li key={one}>{one}</li>
+              ))}
+            </ul>
+          </AlertDescription>
+        </Alert>
+      )}
       {data.problems.length > 0 && (
         <Alert variant="destructive">
           <AlertTitle>정의 오류 — 수정하기 전에는 실행되지 않습니다</AlertTitle>
@@ -202,6 +231,19 @@ export default function PipelineDetailPage() {
               <span>{data.recipe_label}</span>
             )}
           </Fact>
+          <Fact label="담당자">
+            <OwnersLine
+              slug={data.slug}
+              owners={data.owners ?? []}
+              admin={admin}
+              onChanged={detail.reload}
+            />
+          </Fact>
+          <Fact label="실행 주기">
+            <span className={cn(data.schedule_label === '수동' && 'text-muted-foreground')}>
+              {data.schedule_label}
+            </span>
+          </Fact>
           <Fact label="자동 적용">
             <span className={cn(data.auto_apply_label === '미사용' && 'text-muted-foreground')}>
               {data.auto_apply_label}
@@ -217,19 +259,20 @@ export default function PipelineDetailPage() {
       </section>
 
       {admin ? (
-        <>
-          <PipelineActions detail={data} onQueued={detail.reload} />
-          {!data.draft && (
-            <section className="space-y-2">
-              <h2 className="text-base font-semibold">미해결 처리함</h2>
-              <UnresolvedInbox slug={data.slug} onDrafted={() => setVersionsKey((one) => one + 1)} />
-            </section>
-          )}
-        </>
+        <PipelineActions detail={data} onQueued={detail.reload} />
       ) : (
         <p className="text-muted-foreground text-sm">
           [즉시 실행], [적용]은 시스템 관리자만 할 수 있습니다.
         </p>
+      )}
+
+      {data.withheld && <WithheldSection found={data.withheld} admin={admin} />}
+
+      {admin && !data.draft && !data.ended && (
+        <section className="space-y-2">
+          <h2 className="text-base font-semibold">미해결 처리함</h2>
+          <UnresolvedInbox slug={data.slug} onDrafted={() => setVersionsKey((one) => one + 1)} />
+        </section>
       )}
 
       <section className="space-y-2">

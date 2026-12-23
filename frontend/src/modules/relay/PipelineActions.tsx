@@ -5,8 +5,8 @@
  * 실행은 원천을 받아 레시피로 바꾸고 대상 SP 에 **계획(미리 보기)** 만 올린다. 대상에 실제로
  * 넣는 것은 「적용」 이다 — 계획을 읽은 사람이 누른다.
  *
- * 초안(정의 판이 아직 안 켜진 파이프라인)에는 단추를 세우지 않는다 — 서버가 실행을 거절하므로
- * 눌러 봐야 오류뿐이다. 무엇을 하면 서는지만 적는다.
+ * 초안(정의 판이 아직 안 켜진 파이프라인)과 사용을 종료한 것에는 단추를 세우지 않는다 — 서버가
+ * 실행을 거절하므로 눌러 봐야 오류뿐이다. 무엇을 하면 서는지만 적는다.
  *
  * **받기 점검이 멈췄으면**(대량 삭제 · 빈 칸) 「확인 후 진행」 을 낸다 — 지금 멈춘 건수 · 칸까지만
  * 지나가는 실행이다. 원천 · 어댑터를 바로잡았으면 그냥 「지금 실행」 이 지나간다.
@@ -89,12 +89,12 @@ export function PipelineActions({
   const resumes = Boolean(pending && !pending.ok && (pending.part ?? 0) > 0)
   const canApply = Boolean(pending?.ok) || resumes
 
-  if (detail.draft) {
+  if (detail.draft || detail.ended) {
     return (
       <section className="rounded-md border border-dashed p-3">
         <p className="text-muted-foreground text-sm">
-          초안은 실행되지 않습니다. 아래 [정의 버전]에서 버전을 테스트하고 사용하면 [즉시 실행]과
-          [적용]이 표시됩니다.
+          {detail.ended ? '사용을 종료한 파이프라인은' : '초안은'} 실행되지 않습니다. 아래 [정의 버전]에서
+          버전을 테스트하고 사용하면 [즉시 실행]과 [적용]이 표시됩니다.
         </p>
       </section>
     )

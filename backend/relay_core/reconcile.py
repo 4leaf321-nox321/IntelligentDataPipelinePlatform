@@ -6,7 +6,7 @@ relay 는 평소 자기 출력끼리만 견준다(`diff`) — 원천이 안 바�
 
     빠짐       기준엔 있는데 대상에 없다
     안 씀      기준엔 살아 있는데 대상에선 사용 중지다
-    다름       칸 값이 기준과 다르다(빈 칸은 「안 보냄」 이라 견주지 않는다)
+    다름       칸 값이 기준과 다르다(기준이 빈 칸은 견주지 않고, 보정할 때도 건드리지 않는다)
     대상에만   대상엔 살아 있는데 기준엔 없다
 
 **읽기만 한다.** 대상은 이 차례로 고른 한 길로 읽는다(`best_reader`):
@@ -49,20 +49,23 @@ import re
 import shutil
 import sqlite3
 import urllib.parse
+from collections import Counter
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Protocol
 
-from relay_core import sp, spill
+from relay_core import baseline, sp, spill
 from relay_core.definition import Pipeline, Target
 from relay_core.diff import _batches as diff_batches
 from relay_core.diff import head as diff_head
 from relay_core.diff import write_batches
-from relay_core.runner import Outcome, fold, origin_for, pending_of, propose, settle_pending
+from relay_core.refused import Refused, lessen
+from relay_core.runner import Outcome, origin_for, pending_of, propose, settle_pending
 from relay_core.state import State, Workdir, stamp
 from relay_core.submit import SubmitError, Submitter
+from relay_core.withheld import refused_text
 
 #: 대상 목록 한 쪽 — SP 의 API 토큰 상한(`MACHINE_MAX_LIMIT`, ADR 0079). 옛 SP 는 200 으로
 #: 줄여 준다(`limit` 을 말없이 깎는다 — 응답의 `limit` 이 실제 쪽).
@@ -1303,6 +1306,7 @@ def compare(
     시작됐으면 읽은 것을 버린다(둘 다 `deferred`, 보고서 · 이력은 그대로)."""
     submit = submit or Submitter(pipeline.target)
     state = work.load_state()
+    changed = baseline.rebase(work, state, pipeline.target.server)
     waiting = _applying(state, submit)
     if waiting:
         told = (
@@ -1310,17 +1314,24 @@ def compare(
             "다시 대조합니다."
         )
         return Report(at=_now(), baseline="", source=pipeline.source, deferred=told)
-    note = settle_pending(state, submit)
+    note = settle_pending(work, state, submit)
     before = state.applied_run
     # 나눠 보내는 계획이 일부만 들어갔으면 그 조각까지 기준에 접는다 — 안 그러면 들어간 것을
     # 「대상에만 있음」 · 「다름」 으로 센다.
-    fold(work, state)
+    baseline.fold(work, state)
     if note or state.applied_run != before:
         work.save_state(state)
+    changed += baseline.release(work, state, pipeline.others, submit)
     report = Report(at=_now(), baseline=state.applied_run or "", source=pipeline.source)
     if not state.applied_run:
-        report.problems.append("적용한 계획이 없어 비교할 기준 출력이 없습니다.")
+        report.problems.append(
+            f"{changed}실행한 계획을 적용한 후 대조하세요."
+            if changed
+            else "적용한 계획이 없어 비교할 기준 출력이 없습니다."
+        )
         return report
+    if changed:
+        report.notes.append(changed.strip().rstrip("."))
     # 기다리는 계획 — 읽는 사이에 대상에서 그것을 적용하기 시작하면 반쯤 들어간 것을 읽는다.
     waited = state.pending.job_id if state.pending is not None else ""
     folder = work.path(f"work/{stamp()}.reconcile.spill")
@@ -1362,6 +1373,17 @@ def last_report(work: Workdir) -> Report | None:
     return Report.from_json(body) if isinstance(body, dict) else None
 
 
+def _resent(row: dict[str, Any]) -> dict[str, Any]:
+    """기준의 줄을 다시 보낼 모양 — **빈 칸은 뺀다.** 대조가 견주지 않아 보고에도 없는 칸이다.
+    `null` 로 실으면 대상은 「비움」 으로 읽어, 기준이 모르는 대상의 값(못 읽은 칸 —
+    `relay_core.unread`)까지 지운다."""
+    return {
+        name: value
+        for name, value in row.items()
+        if name in ("key", "label") or not _empty(value)
+    }
+
+
 def resync(
     pipeline: Pipeline,
     work: Workdir,
@@ -1380,6 +1402,7 @@ def resync(
     적용을 기다리는 계획이 있으면 올리지 않는다 — 그것을 덮으면 사람이 보던 계획이 사라진다."""
     submit = submit or Submitter(pipeline.target)
     state = work.load_state()
+    baseline.rebase(work, state, pipeline.target.server)
     waiting = _applying(state, submit)
     if waiting:
         return Outcome(
@@ -1387,7 +1410,9 @@ def resync(
             f"대상 SP에서 계획({waiting})을 적용하고 있습니다. 적용이 끝난 후 보정 계획을 "
             "다시 생성하세요.",
         )
-    settle_pending(state, submit)
+    if settle_pending(work, state, submit):
+        work.save_state(state)
+    baseline.release(work, state, pipeline.others, submit)
     if state.pending is not None:
         return Outcome(
             "waiting",
@@ -1420,7 +1445,7 @@ def resync(
             continue
         revive = set(report.types[slug].deprecated)
         found.setdefault(slug, []).extend(
-            {**row, "status": "active"} if str(row.get("key")) in revive else row
+            {**_resent(row), **({"status": "active"} if str(row.get("key")) in revive else {})}
             for row in batch
             if isinstance(row, dict) and str(row.get("key")) in keys
         )
@@ -1525,15 +1550,24 @@ def resync(
 
     try:
         origin = origin_for(pipeline, folder)
-        plan, cut = propose(submit, folder, pipeline.target, origin=origin)
+        sent = propose(submit, folder, pipeline.target, origin=origin)
     except SubmitError as failure:
         return Outcome(
             "blocked", f"{report.summary()} 보정 계획을 생성하지 못했습니다: {failure}"
         )
+    plan = sent.plan
+    # 거부된 행은 뺀다 — 기준에는 그대로 남으므로 다음 대조가 다시 말한다.
+    left_out = refused_text(sent.refused)
+    if sent.empty:
+        return Outcome(
+            "blocked",
+            f"{report.summary()} {left_out}보정 계획에 남은 항목이 없습니다.",
+            link=plan.link,
+        )
+    lessen(counts, _less(report, sent.refused))
     state = work.load_state()
     state.pending = pending_of(
-        plan,
-        cut,
+        sent,
         work,
         run=report.baseline,
         send=f"sends/{when}-resync",
@@ -1548,13 +1582,26 @@ def resync(
         "ok": plan.ok,
         "counts": counts,
     }
-    if cut.parts:
-        event["parts"] = len(cut.parts)
+    if sent.cut.parts:
+        event["parts"] = len(sent.cut.parts)
     state.history.append(event)
     work.save_state(state)
     return Outcome(
         "planned" if plan.ok else "blocked",
-        f"{report.summary()} 보정 계획: {state.pending.summary}",
+        f"{report.summary()} {left_out}보정 계획: {state.pending.summary}",
         link=plan.link,
         counts=counts,
     )
+
+
+def _less(report: Report, rows: Iterable[Refused]) -> dict[tuple[str, str], Counter[str]]:
+    """보정 계획의 건수에서 뺄 수 — 거부된 행이 빠짐 · 다름 · 대상에만 가운데 무엇이었나."""
+    out: dict[tuple[str, str], Counter[str]] = {}
+    for one in rows:
+        objects = one.kind == sp.pipeline.OBJECTS_DIR
+        name = one.ident if objects else edge_text(*one.ident)
+        drift = (report.types if objects else report.relations).get(one.slug)
+        missing = drift is not None and name in drift.missing
+        what = "gone" if one.gone else "created" if missing else "changed"
+        out.setdefault((one.kind, one.slug), Counter())[what] += 1
+    return out

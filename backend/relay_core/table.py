@@ -538,10 +538,12 @@ def convert(
     bucket_rows: int = spill.BUCKET_ROWS,
     scratch: Path | None = None,
     observer: Observer | None = None,
+    after: Callable[[dict[str, Any], Any, Any, dict[str, Any]], None] | None = None,
 ) -> tuple[bool, str]:
     """`sp_table.convert` 와 같다 — (미해결이 없나, 보고서). `scratch` 는 바구니를 둘
     폴더(없으면 `run` 옆) — 끝나면 지운다. `observer` 는 변환을 지켜본다(증분 계획의 색인 —
-    결과는 같다)."""
+    결과는 같다). `after` 는 변환을 마친 뒤 한 번 부른다 — (레시피, 원천 표, 통계가 찬
+    `Mapping`, 참조 대조들). 못 읽은 값을 찾는 자리다(`relay_core.unread`)."""
     table_mod, pipeline = sp.table, sp.pipeline
     spec = table_mod._load_mapping(mapping_path)
     source = spec.get("source") or {}
@@ -625,6 +627,10 @@ def convert(
     if notes:
         text += "\n\n" + "\n".join(notes)
     (run / table_mod.REPORT).write_text(text + "\n", encoding="utf-8")
+    if after is not None:
+        # 참조 대조는 지켜보지 않는 쪽의 것으로 — 다시 푸는 것이 색인에 적히지 않게.
+        matchers = helper.mapping.matchers if helper is not None else mapping.matchers
+        after(spec, table, mapping, matchers)
     return not unresolved, text
 
 

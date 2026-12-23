@@ -28,9 +28,9 @@
 
 레시피 · 계산 필드 · 온톨로지 · 변환 코드(플랫폼 판)가 바뀜, 지난 출력이나 색인이 없음, 색인이
 본 미러가 지금 미러와 다름(반영 뒤 변환이 멈췄거나 미러를 되돌렸다), 레시피에
-해석기(`parser`)나 `on_missing: unresolved` 가 있음(해석기는 행마다 기억하는 통계가 있고,
-미해결 참조는 실행을 멈춘다), 바뀐 행이 너무 많음, 옮긴 객체 수가 색인과 어긋남(안전장치 — 틀린
-출력을 내느니 전체로).
+해석기(`parser`)나 `on_missing: unresolved` 가 있음(해석기는 행마다 기억하는 통계가 있고, 참조
+미해결은 옮긴 행의 것을 다시 세우지 않는다), 바뀐 행이 너무 많음, 옮긴 객체 수가 색인과
+어긋남(안전장치 — 틀린 출력을 내느니 전체로).
 
 ## 비교
 
@@ -68,6 +68,7 @@ from typing import Any
 from relay_core import aliases, compute, diff, mirror, records, sp, spill, table
 from relay_core.mirror import Changes
 from relay_core.state import Workdir
+from relay_core.unread import Look, Unread, noise_in, survey
 
 VERSION = 1
 INDEX = "incremental.sqlite"
@@ -919,11 +920,12 @@ def convert(
     token: str = "",
     bucket_rows: int = spill.BUCKET_ROWS,
     baseline: str | None = None,
+    look: Look | None = None,
 ) -> tuple[Any, Touched | None]:
     """증분 변환 — 지난 출력에서 바뀐 모으기만 다시 모아 `run` 을 짓고 색인을 이어 쓴다. 할 수
     없으면 `NotIncremental`(색인은 그대로 — 전체 변환으로). `convert.Converted` 와, `baseline`(
     지금 기준 출력)과 견줄 것(`Touched` — 이어 견줄 수 없으면 None)을 돌려준다."""
-    from relay_core.convert import Converted
+    from relay_core.convert import finished
 
     plan = ready(work, pipeline, changes)
     spec, got, phases, keys = _prepare(pipeline, source, server=server, token=token)
@@ -988,6 +990,8 @@ def convert(
             bucket_rows,
             baseline,
         )
+        # 못 읽은 값은 표 전체에서 찾는다 — 지난 출력에서 옮긴 객체의 것도 이번 실행의 것이다.
+        unread = survey(spec, got, matchers, noise_in(totals), look or Look())
         db.close()
         _update_index(
             work,
@@ -1012,7 +1016,7 @@ def convert(
     finally:
         db.close()
         store.close()
-    return Converted(run=run, clean=not unresolved, report=text), touched
+    return finished(run, not unresolved, text, unread), touched
 
 
 class _Feed:
@@ -1886,8 +1890,13 @@ def delta(
     options: dict[str, str] | None = None,
     bucket_rows: int = spill.BUCKET_ROWS,
     scratch: Path | None = None,
+    unread: Unread | None = None,
+    was: Unread | None = None,
+    baseline: Path | None = None,
 ) -> diff.Delta:
-    """`diff.delta` 와 **같은 폴더**를 건드린 것만 견줘 만든다 — 바이트도 건수도 같다."""
+    """`diff.delta` 와 **같은 폴더**를 건드린 것만 견줘 만든다 — 바이트도 건수도 같다. `was` 는
+    기준을 만든 실행이 못 읽은 것(`unread.recall`) — 못 읽던 칸을 원천이 비웠으면 그 행이
+    바뀐 것이라 건드린 것에 든다."""
     if out.exists():
         raise FileExistsError(f"실행 폴더가 이미 있습니다: {out}")
     current = touched.run
@@ -1915,6 +1924,8 @@ def delta(
                 spill.count_for(touched.count(wanted), bucket_rows),
                 slugs,
                 {touched.slug(one): touched.workspaces.get(one) for one in now},
+                unread,
+                was,
             )
             for slug, tally in found.counts.items():
                 total = sum(touched.totals[one] for one in now if touched.slug(one) == slug)
@@ -1934,9 +1945,10 @@ def delta(
                 (sp.pipeline.RELATIONS_DIR, edges),
             )
         ]
+        kept, standing = diff.settle(current, objects, edges, unread, was, baseline)
     finally:
         for one in compared:
-            one.sent.drop()
+            one.drop()
         shutil.rmtree(folder, ignore_errors=True)
     diff.finish(
         out,
@@ -1949,7 +1961,7 @@ def delta(
         graves_objects=objects.graves,
         graves_edges=edges.graves,
     )
-    return diff.Delta(run=out, objects=objects.counts, relations=edges.counts)
+    return diff.Delta(out, objects.counts, edges.counts, kept, standing)
 
 
 def compared(work: Workdir, run: Path, baseline: str | None, *, empty: bool) -> None:
@@ -2018,9 +2030,11 @@ def run_conversion(
     enabled: bool = True,
     transform: Callable[..., Any],
     baseline: str | None = None,
+    look: Look | None = None,
 ) -> Conversion:
     """변환 — 증분에 실패하면 실행 폴더를 지우고 전체 변환(색인도 새로 짓는다)으로 간다.
-    `baseline` 은 지금 기준 출력(지난번 적용된 것)의 상대 경로 — 견줄 것을 적어 둘 때 쓴다."""
+    `baseline` 은 지금 기준 출력(지난번 적용된 것)의 상대 경로 — 견줄 것을 적어 둘 때 쓴다.
+    `look` 은 못 읽은 값을 찾을 때 함께 볼 계산 칸이다(`relay_core.unread`)."""
     reason = ""
     if not enabled:
         reason = "증분 계획을 사용하지 않음"
@@ -2037,6 +2051,7 @@ def run_conversion(
                 server=server,
                 token=token,
                 baseline=baseline,
+                look=look,
             )
             return Conversion(made, "incremental", "", touched)
         except NotIncremental as refused:
@@ -2062,7 +2077,13 @@ def run_conversion(
             log.warning("증분 계획의 색인을 짓지 못했습니다: %s", work.root, exc_info=True)
     try:
         made = transform(
-            source, pipeline.recipe, run, server=server, token=token, observer=builder
+            source,
+            pipeline.recipe,
+            run,
+            server=server,
+            token=token,
+            observer=builder,
+            look=look,
         )
     except BaseException:
         if builder is not None:

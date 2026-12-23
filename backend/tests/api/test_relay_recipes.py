@@ -12,7 +12,8 @@ from fastapi.testclient import TestClient
 from sqlalchemy.orm import Session
 
 from app.config import get_settings
-from app.modules.relay import recipes
+from app.modules.relay import recipes, services
+from app.modules.relay.models import RelayRecipe
 from relay_core.mirror import Mirror
 from relay_core.records import SourceRecord
 from relay_core.state import Workdir
@@ -134,6 +135,54 @@ def test_어댑터가_안_내는_열을_읽는_초안은_저장하되_알린다(
     assert saved.json()["problems"] == ["어댑터가 제공하지 않는 열을 참조합니다: REGION"]
     wrong = _draft(client, admin.headers, slug, {"format": "x"})
     assert wrong.status_code == 422
+
+
+def test_모양이_틀린_레시피는_저장하되_사용할_수_없다(
+    client: TestClient, admin: Signed, registry: Path
+) -> None:
+    """저장은 된다 — 고치던 것을 잃지 않게. 전에는 저장한 뒤의 점검에서 500 으로 끝났다."""
+    slug = _slug()
+    _definition(registry, slug)
+    body = copy.deepcopy(RECIPE)
+    body["types"][0]["fields"]["model_kind"] = {"column": "KIND", "match": "kind"}
+    saved = _draft(client, admin.headers, slug, body)
+    assert saved.status_code == 201, saved.text
+    (said,) = saved.json()["problems"]
+    assert "형식이 올바르지 않습니다" in said and "plm_model.model_kind" in said
+
+    path = f"/api/relay/pipelines/{slug}/recipes/1"
+    used = client.post(f"{path}/activate", headers=admin.headers)
+    assert used.status_code == 422, used.text
+    assert used.json()["error"]["code"].endswith("RELAY-0057")
+    assert "plm_model.model_kind" in used.json()["error"]["message"]
+    _mirror(slug)
+    tried = client.post(f"{path}/test", headers=admin.headers)
+    assert tried.status_code < 500, tried.text
+
+
+def test_모양이_틀린_레시피를_쓰는_파이프라인_하나가_나머지를_멈추지_않는다(
+    client: TestClient, admin: Signed, registry: Path, db: Session
+) -> None:
+    """전에 사용한 것이거나 DB 를 손으로 고친 것이라도 — 그 파이프라인의 정의 오류일 뿐이다."""
+    bad, good = _slug(), _slug()
+    for slug in (bad, good):
+        _definition(registry, slug, schedule={"daily_at": "01:00"})
+    body = copy.deepcopy(RECIPE)
+    body["types"][0]["fields"]["model_kind"] = {"column": "KIND", "match": "kind"}
+    db.add(
+        RelayRecipe(
+            pipeline_slug=bad, version=1, status="active", body=body, note="", client=""
+        )
+    )
+    db.commit()
+    found = {one.slug: one for one in services.catalog(db)}
+    assert any("형식이 올바르지 않습니다" in one for one in found[bad].problems)
+    assert found[good].problems == []
+    for path in ("map", f"pipelines/{bad}", "overview"):
+        got = client.get(f"/api/relay/{path}", headers=admin.headers)
+        assert got.status_code == 200, (path, got.text)
+    queued = services.enqueue_due(db)
+    assert good in queued and bad not in queued
 
 
 def test_표본과_대상_정의는_시스템_관리자만(

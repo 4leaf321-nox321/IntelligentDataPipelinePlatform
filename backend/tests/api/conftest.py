@@ -217,10 +217,20 @@ def work_until(db: Session, job_id: uuid.UUID) -> None:
 
 @pytest.fixture
 def registry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
-    """중계의 정의 폴더 · 작업 폴더를 임시로 — 시험의 정의는 지어낸 원천 · 대상이다."""
+    """중계의 정의 폴더 · 작업 폴더를 임시로 — 시험의 정의는 지어낸 원천 · 대상이다. DB 의 정의
+    · 레시피도 비운다: 앞의 시험이 켜 둔 파이프라인이 남으면 그 타입 · 토큰이 이 시험의 것과
+    겹친다."""
+    from sqlalchemy import delete
+
     from app.config import get_settings
+    from app.database import SessionLocal
+    from app.modules.relay.models import RelayDefinition, RelayRecipe
     from tests.unit.test_relay_core import RECIPE
 
+    with SessionLocal() as session:
+        session.execute(delete(RelayDefinition))
+        session.execute(delete(RelayRecipe))
+        session.commit()
     root = tmp_path / "pipelines"
     root.mkdir()
     (root / "recipe.table.json").write_text(json.dumps(RECIPE), encoding="utf-8")

@@ -75,6 +75,11 @@ class Spill:
                     return
                 yield from batch
 
+    def every(self) -> Iterator[Any]:
+        """전부 — 바구니의 차례라 넣은 차례도 식별자의 차례도 아니다(`merged` 와 다르다)."""
+        for bucket in range(self.count):
+            yield from self.read(bucket)
+
     def drop(self) -> None:
         self.close()
         shutil.rmtree(self.folder, ignore_errors=True)

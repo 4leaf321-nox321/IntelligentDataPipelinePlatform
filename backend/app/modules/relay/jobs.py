@@ -20,7 +20,7 @@ from sqlalchemy import text
 
 from app.config import get_settings
 from app.modules.jobs import kinds
-from app.modules.relay import alerts, recipes, services
+from app.modules.relay import alerts, overlap, recipes, services
 from relay_core import intake, isolate, retract, runner
 from relay_core.definition import DefinitionError, Pipeline, load_body
 from relay_core.describe import Described
@@ -86,9 +86,7 @@ def _load(work: kinds.Work) -> tuple[Described, Pipeline, Workdir]:
     work.progress("정의 조회", 0, 0)
     found = services.by_slug(slug, work.db)
     if found.draft:
-        raise DefinitionError(
-            f"{slug}의 정의가 아직 초안입니다. 화면에서 정의 버전을 사용해야 실행됩니다."
-        )
+        raise DefinitionError(services.unused(found))
     if found.problems:
         raise DefinitionError("정의 오류로 실행할 수 없습니다: " + " / ".join(found.problems))
     # **켜진 레시피 판이 있으면 그것이 돈다** — 없으면 정의 파일의 `recipe`. 정의도 같다 —
@@ -103,7 +101,11 @@ def _load(work: kinds.Work) -> tuple[Described, Pipeline, Workdir]:
         cert_root=get_settings().relay_cert_path,
         inbox=get_settings().relay_work_dir / slug / "inbox",
     )
-    pipeline = replace(pipeline, origin=origin_base(pipeline.slug))
+    pipeline = replace(
+        pipeline,
+        origin=origin_base(pipeline.slug),
+        others=overlap.elsewhere(work.db, slug, found.target_server, found.types),
+    )
     return found, pipeline, Workdir(get_settings().relay_work_dir, pipeline.slug)
 
 
@@ -217,6 +219,9 @@ def _cancels_target(pipeline: Pipeline, folder: Workdir) -> Iterator[None]:
         try:
             state = folder.load_state()
             plan = state.pending.job_id if state.pending else ""
+            if state.auto:  # 사람이 멈춘 계획이다 — 다음 실행이 자동 적용을 잇지 않는다
+                state.auto = ""
+                folder.save_state(state)
             if plan:
                 answer = Submitter(pipeline.target).cancel_apply(plan)
                 if answer != "none":
@@ -296,6 +301,10 @@ def _run_held(work: kinds.Work, *, apply: bool) -> dict[str, Any]:
                 accept=_accept(work),
                 full=bool(work.params.get("full")),
                 incremental_plan=get_settings().relay_incremental,
+                # 대상이 거부한 내용을 타이머가 몇 분마다 다시 묻지 않는다. 사람이 돌리면 늘
+                # 다시 묻는다 — 대상 쪽 원인을 고치고 누른 것일 수 있다. 후속 실행은 다시
+                # 물으려고 도는 것이다(`services.follow_turn`).
+                recheck=work.params.get("by") != "timer" or bool(work.params.get("follow")),
             )
         except isolate.MemoryLimitExceeded as refused:
             _killed(folder, refused)
@@ -322,11 +331,19 @@ def _run_held(work: kinds.Work, *, apply: bool) -> dict[str, Any]:
         "summary": f"[{outcome.status}] {outcome.message}",
         "link": outcome.link,
         "counts": outcome.counts,
+        "withheld": _withheld(outcome.withheld),
         **outcome.memory,
         # 대조 보고서를 새로 썼다 — 알림(`alerts`)이 대조 갈래도 본다.
         "reconciled": reconciled,
         "pruned": _tidy(folder),
     }
+
+
+def _withheld(found: dict[str, Any]) -> dict[str, int]:
+    """전송 보류의 건수만 — 자리와 원천의 예시 값은 작업 폴더의 `withheld.json` 에
+    있다(파이프라인 상세가 보인다). 작업 기록은 원천의 값을 들지 않는다."""
+    names = ("count", "before", "unread", "conflicts", "refused", "kept")
+    return {name: int(found.get(name) or 0) for name in names} if found.get("count") else {}
 
 
 def _accept(work: kinds.Work) -> intake.Accept | None:

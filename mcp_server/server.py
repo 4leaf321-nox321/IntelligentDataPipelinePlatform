@@ -189,7 +189,9 @@ async def relay_map(ctx: Context) -> Any:
 @mcp.tool()
 async def pipeline_get(ctx: Context, slug: str) -> Any:
     """파이프라인 상세: 원천, 대상, 사용 중인 레시피(recipe_label), 속성 매핑표(lineage),
-    상태, 실행 이력."""
+    상태, 실행 이력, 전송 보류(`withheld`: 마지막 실행이 전송하지 않은 항목의 속성, 사유, 예시
+    값, 건수), 실패한 실행의 자동 재시도 예정(`retry`), 담당자(`owners`: 알림을 받는 사람.
+    비어 있으면 시스템 관리자 전원)."""
     got = await _call(ctx, "GET", f"/relay/pipelines/{slug}")
     got["history"] = got.get("history", [])[:10]
     return got
@@ -245,8 +247,11 @@ async def recipe_test(
     ctx: Context, slug: str, version: int, sample_rows: list[dict[str, Any]] | None = None
 ) -> Any:
     """레시피 테스트: 지정한 버전을 미러에 실행합니다. **대상에는 아무것도 전송하지
-    않습니다.** 결과는 clean, rows(타입별 행 수), unresolved(미해결), would_send(사용 시
-    전송 예정: 생성, 변경, 삭제), report(값을 마스킹한 패턴)입니다. 수신 데이터가 없으면
+    않습니다.** 결과는 clean, rows(타입별 행 수), withheld(사용 시 전송 보류할 항목: 변환하지
+    못한 값과 값 충돌의 속성, 사유, 예시 값, 건수), unresolved(미해결), would_send(사용 시
+    전송 예정: 생성, 변경, 삭제), report(값을 마스킹한 패턴)입니다. withheld와 unresolved는
+    실행을 중단하지 않습니다. 해당 항목만 전송하지 않고 대상의 기존 값을 유지합니다. error가
+    있으면 변환이 중단된 것이며, 사용하면 실행도 중단됩니다. 수신 데이터가 없으면
     `sample_rows`(원천이 전송하는 형식의 항목, 최대 1,000개)로 테스트합니다. 이때 정의의
     식별자와 열로 표를 구성해 변환하며, would_send는 집계하지 않습니다."""
     body = {"sample_rows": sample_rows} if sample_rows is not None else None
@@ -440,11 +445,32 @@ def _approval_tool(fn: Any) -> Any:
     return mcp.tool(annotations=_DESTRUCTIVE, description=description)(fn)
 
 
+def _withheld_brief(found: dict[str, Any] | None) -> dict[str, Any] | None:
+    """전송 보류를 승인 전에 보일 만큼만 — 건수와 사유. 원천의 예시 값은 `pipeline_get` 에."""
+    if not found:
+        return None
+    count = int(found.get("count") or 0)
+    values = [
+        f"{one['owner']}.{one['name']}: {one['why']} {one['rows']}건"
+        for one in found.get("places") or []
+    ]
+    rows = [
+        f"{one['owner']}: 대상이 거부한 행 {one['rows']}건"
+        for one in found.get("refusals") or []
+    ]
+    return {
+        "count": count,
+        "added_since_last_apply": max(0, count - int(found.get("before") or 0)),
+        "reasons": values + rows,
+    }
+
+
 @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
 async def plan_review(ctx: Context, slug: str) -> Any:
     """적용 대기 계획 확인: 계획 번호(plan_job_id), 종류(실행 · 보정 · 회수), 생성 · 변경 ·
-    삭제 건수, 대상 SP의 계획 화면 링크, 수신 검증 중단 사유와 삭제 건수, 회수 후 중지 상태.
-    승인 도구를 부르기 전에 이 내용을 사람에게 보여 줍니다."""
+    삭제 건수, 대상 SP의 계획 화면 링크, 전송 보류(withheld: 마지막 실행이 전송하지 않은 항목의
+    건수와 사유), 수신 검증 중단 사유와 삭제 건수, 회수 후 중지 상태. 승인 도구를 부르기 전에
+    이 내용을 사람에게 보여 줍니다."""
     got = await _call(ctx, "GET", f"/relay/pipelines/{slug}")
     state = got.get("state") or {}
     pending = state.get("pending") or {}
@@ -466,6 +492,7 @@ async def plan_review(ctx: Context, slug: str) -> Any:
         }
         if job_id
         else None,
+        "withheld": _withheld_brief(got.get("withheld")),
         "held": {
             "deleted": int((held.get("findings") or {}).get("deleted") or 0),
             "blanks": [
@@ -509,7 +536,7 @@ async def pipeline_accept(ctx: Context, slug: str, accept_deleted: int, approval
 @_approval_tool
 async def definition_activate(ctx: Context, slug: str, version: int, approval: str) -> Any:
     """정의 버전 사용: 다음 실행부터 이 정의 버전으로 실행합니다. pipeline_test 결과(원천 수신,
-    대상 연결, 사용 시 전송 예정 건수)와 자동 적용 · 실행 주기 설정을 보여 주고
+    대상 연결, 사용 시 전송 예정 건수, 전송 보류 건수)와 자동 적용 · 실행 주기 설정을 보여 주고
     승인받습니다."""
     body = {"approval": approval}
     path = f"/relay/pipelines/{slug}/definitions/{version}/activate"
@@ -517,9 +544,20 @@ async def definition_activate(ctx: Context, slug: str, version: int, approval: s
 
 
 @_approval_tool
+async def definition_end(ctx: Context, slug: str, version: int, approval: str) -> Any:
+    """파이프라인 사용 종료: 사용 중인 정의 버전의 사용을 종료해 실행 · 대조 · 푸시 수신을
+    중단합니다. 대상에 전송한 데이터는 그대로 남고, 버전을 다시 사용하면 이어서 실행합니다.
+    중단할 파이프라인과 이유, 이어서 전송할 파이프라인, 적용 대기 계획이 있는지(사용을
+    종료하면 적용할 수 없음)를 보여 주고 승인받습니다."""
+    body = {"approval": approval}
+    path = f"/relay/pipelines/{slug}/definitions/{version}/end"
+    return await _call(ctx, "POST", path, body=body)
+
+
+@_approval_tool
 async def recipe_activate(ctx: Context, slug: str, version: int, approval: str) -> Any:
-    """레시피 버전 사용: 다음 실행부터 이 레시피 버전으로 변환합니다. recipe_test 결과(미해결,
-    사용 시 전송 예정 생성 · 변경 · 삭제)를 보여 주고 승인받습니다."""
+    """레시피 버전 사용: 다음 실행부터 이 레시피 버전으로 변환합니다. recipe_test 결과(전송
+    보류, 사용 시 전송 예정 생성 · 변경 · 삭제)를 보여 주고 승인받습니다."""
     body = {"approval": approval}
     return await _call(
         ctx, "POST", f"/relay/pipelines/{slug}/recipes/{version}/activate", body=body
@@ -567,15 +605,16 @@ async def pipeline_trace(ctx: Context, slug: str, type_slug: str, key: str) -> A
     값(행 번호)과 원천 행, 연결된 관계, 마지막 대조 결과(`reconcile.state`, 값이 다른
     속성)를 반환합니다. 대조 결과가 '값 불일치'이면 이 도구로 원인을 구분합니다. 레시피의
     값 형식이 원인이면 레시피를 수정하고, 원천이 원인이면 원천 담당자에게 알리고, 대상에서
-    변경된 경우이면 보정 계획을 생성합니다. 조회만 합니다."""
+    변경된 경우이면 보정 계획을 생성합니다. 속성의 `kept`는 그 속성을 전송 보류하고 대상의
+    기존 값을 유지한 사유입니다. 조회만 합니다."""
     params = {"type_slug": type_slug, "key": key}
     return await _call(ctx, "GET", f"/relay/pipelines/{slug}/trace", params=params)
 
 
 @mcp.tool()
 async def pipeline_unresolved(ctx: Context, slug: str) -> Any:
-    """미해결 처리함: 미해결로 중단된 실행의 **참조**(대상에서 찾지 못한 원천 표기, 필드, 행
-    수, 대상의 후보)와 **값 충돌**(같은 식별자인데 행마다 값이 다름)을 조회합니다. 참조에
+    """미해결 처리함: 마지막 실행의 **참조**(대상에서 찾지 못한 원천 표기, 필드, 행 수, 대상의
+    후보)와 **값 충돌**(같은 식별자인데 행마다 값이 다름)을 조회합니다. 참조에
     대응하는 대상 키를 제안하려면 후보 중에서만 선택해 레시피의 `relay_aliases`에 추가한 초안을
     `recipe_draft_save`로 저장합니다(사용은 사람의 승인 후 recipe_activate). 값 충돌은
     레시피(집계 속성)나 원천에서 해결합니다. `split_fields`는 객체별 값 충돌 속성입니다(집계
@@ -612,10 +651,10 @@ async def alias_requests(ctx: Context, slug: str) -> Any:
 
 @mcp.tool()
 async def pipeline_trend(ctx: Context, slug: str, limit: int = 30) -> Any:
-    """실행 추이: 실행별 수신 행, 미러, 계획 건수, 소요 시간, 중단된 단계, 변환·비교 방식(증분
-    또는 전체와 그 사유), 단계별 최고 메모리와 시간(최근 실행부터 `limit`건). 원천의 수신량
-    급감이나 연속 실패, 실행이 느려지거나 메모리가 커진 까닭을 확인할 때 사용합니다. 조회만
-    합니다."""
+    """실행 추이: 실행별 수신 행, 미러, 계획 건수, 전송 보류 건수(withheld), 소요 시간, 중단된
+    단계, 변환·비교 방식(증분 또는 전체와 그 사유), 단계별 최고 메모리와 시간(최근 실행부터
+    `limit`건). 원천의 수신량 급감이나 연속 실패, 실행이 느려지거나 메모리가 커진 까닭을
+    확인할 때 사용합니다. 조회만 합니다."""
     return await _call(ctx, "GET", f"/relay/pipelines/{slug}/trend", params={"limit": limit})
 
 
@@ -725,6 +764,8 @@ async def pipeline_scaffold(
     사용은 사람의 승인 후 definition_activate · recipe_activate로 합니다. 대상에 타입이
     없으면(`type_missing`) `nav_group`(사이드바 그룹: 기존 그룹 slug 또는 새 그룹)을 따르고,
     지정하지 않으면 대상의 그룹 중에서 선택합니다(recipe.nav_group에 선택한 그룹과 사유).
+    `schedule`(실행 주기: {"daily_at": "01:00"} · {"daily_at": ["06:00", "18:00"]} ·
+    {"every_minutes": 60}, 요일을 정하면 "weekdays": ["mon", "fri"])은 없으면 수동입니다.
     `reconcile`(대조 일정: {"weekdays": ["sun"], "at": "03:00"} · {"every_days": 14} ·
     false)을 주면 정의에 넣고, 없으면 서버의 기본 주기를 따릅니다."""
     body: dict[str, Any] = {
@@ -751,17 +792,26 @@ async def pipeline_scaffold(
 @mcp.tool()
 async def secrets_status(ctx: Context) -> Any:
     """인증 정보 상태: 정의가 사용하는 인증 정보별 상태 `screen`(입력됨), `server`(서버
-    설정), `missing`(미입력)과 사용처. **값은 포함하지 않습니다.** missing이면 사람에게
+    설정), `missing`(미입력), 사용처와 만료. **값은 포함하지 않습니다.** missing이면 사람에게
     화면의 [중계] › [인증 정보]에서 입력하도록 요청합니다(값을 대화로 받지 않습니다).
-    `missing`에는 미입력 이름, `link`에는 사람에게 전달할 화면 주소가 있습니다."""
+    `missing`에는 미입력 이름, `expiring`에는 곧 만료되거나(`soon`) 만료되었거나(`expired`)
+    대상 SP가 거부한(`rejected`) 이름, `link`에는 사람에게 전달할 화면 주소가 있습니다.
+    expiring이면 새 값을 발급받아 같은 화면에서 변경하도록 요청합니다. `kind`가 `cert`인
+    항목은 서버의 인증서 파일입니다. 운영자가 서버에서 교체합니다."""
     got = await _call(ctx, "GET", "/relay/secrets")
     # 목록 그대로 내면 MCP 가 원소마다 따로 실어 「무엇이 비었나」 가 흩어진다 — 묶어서 낸다.
     listed = got if isinstance(got, list) else []
     missing = [one["name"] for one in listed if one.get("status") == "missing"]
+    expiring = {
+        one["name"]: one["expires_stage"] for one in listed if one.get("expires_stage")
+    }
+    files = {one["name"] for one in listed if one.get("kind") == "cert"}
+    asked = dict.fromkeys([*missing, *(name for name in expiring if name not in files)])
     return {
         "secrets": listed,
         "missing": missing,
-        "link": {name: f"/relay/secrets?name={name}" for name in missing},
+        "expiring": expiring,
+        "link": {name: f"/relay/secrets?name={name}" for name in asked},
     }
 
 

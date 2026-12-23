@@ -26,7 +26,7 @@ from sqlalchemy.orm import Session
 
 from app.config import get_settings
 from app.modules.accounts.models import User
-from app.modules.relay import definitions, recipes, secrets, services
+from app.modules.relay import definitions, overlap, recipes, secrets, services
 from app.shared.errors import AppError, code
 from relay_core import scaffold as engine
 from relay_core.definition import env_names
@@ -87,18 +87,6 @@ def _from_columns(columns: dict[str, str]) -> dict[str, Any]:
     }
 
 
-def _taken(db: Session, slug: str, server: str) -> dict[str, str]:
-    """같은 대상에서 다른 파이프라인이 채우는 타입 → 그 파이프라인 — 한 타입은 한 길로만
-    채운다(ADR 0001). 거기는 객체를 만들지 않고 참조만 한다."""
-    out: dict[str, str] = {}
-    for one in services.catalog(db):
-        if one.slug == slug or one.draft or one.target_server != server:
-            continue
-        for type_slug in one.types:
-            out.setdefault(type_slug, one.slug)
-    return out
-
-
 def _trial_brief(trial: dict[str, Any]) -> dict[str, Any]:
     source = trial.get("source") or {}
     target = trial.get("target") or {}
@@ -116,7 +104,15 @@ def _trial_brief(trial: dict[str, Any]) -> dict[str, Any]:
         },
         "recipe": {
             k: recipe.get(k)
-            for k in ("clean", "rows", "unresolved_count", "would_send", "problems", "against")
+            for k in (
+                "clean",
+                "rows",
+                "unresolved_count",
+                "withheld",
+                "would_send",
+                "problems",
+                "against",
+            )
             if k in recipe
         },
         "intake": trial.get("intake"),
@@ -267,7 +263,7 @@ def run(
                 body["source"],
                 key_spec["column"],
                 label_col,
-                taken=_taken(db, slug, described.target_server),
+                taken=overlap.taken(db, slug, described.target_server),
             )
         else:
             made = engine.first_recipe(

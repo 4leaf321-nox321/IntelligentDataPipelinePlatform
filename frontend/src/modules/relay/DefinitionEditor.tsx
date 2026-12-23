@@ -31,17 +31,15 @@ import {
   keyOf,
   keyText,
   reconcileKindOf,
-  scheduleKindOf,
   textOf,
-  WEEKDAYS,
   weekdaysOf,
   withAt,
   withAuthKind,
   withReconcileKind,
-  withSchedule,
   withWeekday,
 } from '@/modules/relay/definitionEdit'
-import type { DefinitionDoc, ReconcileKind, ScheduleKind } from '@/modules/relay/definitionEdit'
+import type { DefinitionDoc, ReconcileKind } from '@/modules/relay/definitionEdit'
+import { ScheduleInput, WeekdayChecks } from '@/modules/relay/ScheduleInput'
 import { ErrorNotice } from '@/shared/components/ErrorNotice'
 import { Alert, AlertDescription } from '@/shared/components/ui/alert'
 import { Button } from '@/shared/components/ui/button'
@@ -60,15 +58,33 @@ function startLabel(one: DefinitionVersion): string {
   return `버전 ${one.version}(${state}${one.note ? ` · ${one.note}` : ''})`
 }
 
-function Row({ label, hint, children }: { label: string; hint?: string; children: ReactNode }) {
+/**
+ * 이름 · 입력 한 줄. 입력이 여럿이면 `group` — `label` 안의 `label`(요일 칸)은 누를 때 첫 입력으로 초점을
+ * 옮긴다.
+ */
+function Row({
+  label,
+  hint,
+  group = false,
+  children,
+}: {
+  label: string
+  hint?: string
+  group?: boolean
+  children: ReactNode
+}) {
+  const Tag = group ? 'div' : 'label'
   return (
-    <label className="grid gap-1 text-sm sm:grid-cols-[13rem_1fr] sm:items-start">
+    <Tag
+      className="grid gap-1 text-sm sm:grid-cols-[13rem_1fr] sm:items-start"
+      {...(group ? { role: 'group', 'aria-label': label } : {})}
+    >
       <span className="text-muted-foreground pt-1.5 text-xs">{label}</span>
       <span className="space-y-0.5">
         {children}
         {hint && <span className="text-muted-foreground block text-xs">{hint}</span>}
       </span>
-    </label>
+    </Tag>
   )
 }
 
@@ -221,9 +237,7 @@ function DefinitionFields({
   const rows = columnRows(adapter.columns)
   const intake = doc.intake
   const intakeOn = intake !== false
-  const scheduleKind = scheduleKindOf(doc.schedule)
   const reconcileKind = reconcileKindOf(doc.reconcile)
-  const reconcileDays = weekdaysOf(doc.reconcile)
   const [columns, setColumns] = useState<[string, string][]>(() => rows ?? [])
   const authText = (name: string) => textOf(at(auth, [name]))
   const putAuth = (name: string, text: string) => {
@@ -358,41 +372,11 @@ function DefinitionFields({
       </Group>
 
       <Group title="실행 주기 · 대상">
-        <Row label="실행 주기">
-          <span className="flex flex-wrap items-center gap-2">
-            <select
-              aria-label="실행 주기"
-              className={SELECT}
-              value={scheduleKind}
-              onChange={(event) => {
-                const next = event.target.value as ScheduleKind
-                put(['schedule'], withSchedule(doc.schedule, next, next === 'daily' ? '01:00' : '60'))
-              }}
-            >
-              <option value="manual">수동</option>
-              <option value="daily">매일</option>
-              <option value="every">N분마다</option>
-            </select>
-            {scheduleKind === 'daily' && (
-              <Input
-                aria-label="매일 시각"
-                type="time"
-                className="h-8 w-32"
-                value={textOf(at(doc.schedule, ['daily_at']))}
-                onChange={(event) => put(['schedule'], withSchedule(doc.schedule, 'daily', event.target.value))}
-              />
-            )}
-            {scheduleKind === 'every' && (
-              <Input
-                aria-label="분 간격"
-                className="h-8 w-24 font-mono text-xs"
-                value={textOf(at(doc.schedule, ['every_minutes']))}
-                onChange={(event) => put(['schedule'], withSchedule(doc.schedule, 'every', event.target.value))}
-              />
-            )}
-          </span>
+        <Row label="실행 주기" group>
+          <ScheduleInput schedule={doc.schedule} onChange={(next) => put(['schedule'], next)} />
         </Row>
         <Row
+          group
           label="대조 주기"
           hint="대상 SP와의 대조 시점. 같은 파이프라인의 실행 · 적용 종료 후 대조. 시각 미입력 시 서버의 대조 시각"
         >
@@ -412,17 +396,11 @@ function DefinitionFields({
             </select>
             {reconcileKind === 'weekly' && (
               <>
-                {WEEKDAYS.map(([day, label]) => (
-                  <label key={day} className="flex items-center gap-1 text-sm">
-                    <input
-                      type="checkbox"
-                      aria-label={`대조 요일 ${label}`}
-                      checked={reconcileDays.includes(day)}
-                      onChange={(event) => put(['reconcile'], withWeekday(doc.reconcile, day, event.target.checked))}
-                    />
-                    {label}
-                  </label>
-                ))}
+                <WeekdayChecks
+                  label="대조 요일"
+                  chosen={weekdaysOf(doc.reconcile)}
+                  onToggle={(day, on) => put(['reconcile'], withWeekday(doc.reconcile, day, on))}
+                />
                 <Input
                   aria-label="대조 최소 간격(일)"
                   className="h-8 w-28 font-mono text-xs"

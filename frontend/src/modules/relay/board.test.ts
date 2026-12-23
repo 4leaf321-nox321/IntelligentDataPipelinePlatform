@@ -84,6 +84,21 @@ describe('파이프라인 운영 현황', () => {
     expect(defaultView(rows())).toBe('attention')
   })
 
+  it('사용을 종료한 것은 남은 불일치가 있어도 확인 필요가 아니고, 맨 뒤에 선다', () => {
+    const list = pipelineRows(
+      buildGraph({
+        ...map(),
+        nodes: [pipeline('a_old', 'ended', { drift: 2, withheld_new: 5 }), pipeline('b_new', 'ok')],
+        edges: [],
+      }),
+    )
+    expect(list.map(needsAttention)).toEqual([false, false])
+    expect(defaultView(list)).toBe('all')
+    const all = { view: 'all' as const, status: '', query: '', sort: 'attention' as const }
+    expect(slugs(boardRows(list, all))).toEqual(['b_new', 'a_old'])
+    expect(statusCounts(list).map((one) => one.value)).toEqual(['ok', 'ended'])
+  })
+
   it('상태별 건수는 급한 차례로, 서버의 라벨로', () => {
     expect(statusCounts(rows())).toEqual([
       { value: 'failed', label: '실패', count: 1 },
@@ -120,6 +135,27 @@ describe('파이프라인 운영 현황', () => {
     expect(attentionReason(byName.get('plm_part')!)).toBe('대상 불일치 3건')
     expect(rows().filter(applicable).map((one) => one.node.label)).toEqual(['mes_result'])
   })
+
+  it('전송 보류는 마지막 적용 이후 늘었을 때만 확인 필요다', () => {
+    const [grown, steady, retrying, spent] = pipelineRows(
+      buildGraph({
+        ...map(),
+        nodes: [
+          pipeline('grown', 'ok', { withheld: 1240, withheld_new: 37 }),
+          pipeline('steady', 'ok', { withheld: 40, withheld_new: 0 }),
+          pipeline('retrying', 'failed', { retry: { number: 2, of: 3, at: '2026-12-23T01:50:00Z' }, retried: 1 }),
+          pipeline('spent', 'failed', { retry: null, retried: 3 }),
+        ],
+        edges: [],
+      }),
+    )
+    expect([grown, steady].map(needsAttention)).toEqual([true, false])
+    expect(attentionReason(grown)).toBe('전송 보류 1,240건(마지막 적용 이후 37건 증가)')
+    expect(attentionReason(steady)).toBe('')
+    // 시험이 도는 곳의 시간대로 — 분은 어디서나 같다.
+    expect(attentionReason(retrying)).toMatch(/^자동 재시도 2\/3 예정\(\d{2}:50\)$/)
+    expect(attentionReason(spent)).toBe('자동 재시도 3회 실패')
+  })
 })
 
 describe('지도 요약 보기', () => {
@@ -148,6 +184,10 @@ describe('지도 요약 보기', () => {
     const visible = new Set(['pipeline:plm_model', 'system:plm', 'endpoint:plm-a', 'target:hub'])
     const groups = summaryGraph(graph, visible).nodes.filter((one) => one.id.startsWith('group:'))
     expect(groups.map((one) => [one.label, one.sub])).toEqual([['파이프라인 1개', '모두 정상']])
+    // 사용을 종료한 것만 모인 그룹을 「모두 정상」 이라고 하지 않는다.
+    const over = { ...map(), nodes: map().nodes.map((one) => (one.kind === 'pipeline' ? { ...one, status: 'ended' } : one)) }
+    const [ended] = summaryGraph(buildGraph(over), null).nodes.filter((one) => one.id.startsWith('group:'))
+    expect([ended.sub, ended.status]).toEqual(['모두 사용 종료', 'ended'])
     expect(SUMMARY_AT).toBeGreaterThan(0)
   })
 })

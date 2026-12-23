@@ -1,6 +1,6 @@
 /**
- * 미해결 작업함 — 실행이 미해결로 멈추면 그 미해결을 여기서 푼다. **시스템 관리자만**(원천 표기가
- * 그대로 나온다).
+ * 미해결 작업함 — 마지막 실행의 미해결을 여기서 푼다. 미해결은 실행을 멈추지 않는다 — 그 항목만 보내지 않고
+ * 남긴다(전송 보류). 풀면 다음 실행이 보낸다. **시스템 관리자만**(원천 표기가 그대로 나온다).
  *
  * - **참조**(참조 대조가 대상에서 못 찾은 원천 표기)는 대상의 키를 선택한다. 후보는 대상에 있는 것
  *   안에서만 — 식별자 · 이름 · 별칭과 견준 규칙의 후보, 대상이 「여럿과 맞음」 으로 준 후보, 그리고
@@ -175,9 +175,9 @@ export function UnresolvedInbox({
   return (
     <div className="space-y-3">
       <p className="text-sm">
-        {shownDateTime(data.at)} 실행이 미해결로 중단되었습니다(참조 {references.length}건, 값 충돌{' '}
-        {data.splits.length}건). 선택한 키는 <b>{data.recipe_label || '현재 레시피'}</b>에 추가되어 레시피
-        버전 초안으로 저장됩니다.
+        {shownDateTime(data.at)} 실행에서 미해결이 발생했습니다(참조 {references.length}건, 값 충돌{' '}
+        {data.splits.length}건). 해당 항목은 전송하지 않고 대상의 기존 값을 유지합니다. 선택한 키는{' '}
+        <b>{data.recipe_label || '현재 레시피'}</b>에 추가되어 레시피 버전 초안으로 저장됩니다.
       </p>
       {data.problems.length > 0 && (
         <Alert className="border-amber-500/40 bg-amber-500/5">

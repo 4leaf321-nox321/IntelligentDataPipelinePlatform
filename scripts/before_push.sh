@@ -4,11 +4,12 @@
 # 왜 있나: 로컬에서 통과한 것이 CI 에서 두 번 깨졌다. 한 번은 시험이 개발 `.env` 의
 # `EXTENSIONS=sample` 에 기대서(CI 에는 `.env` 가 없다), 한 번은 `openapi.json` 을
 # 재생성한 **뒤에** 독스트링을 고쳐서. 둘 다 사람이 순서를 기억해야 하는 종류이고,
-# 그런 것은 바쁠 때 반드시 빠진다. 한 번 돌리는 데 4~6분 — CI 왕복 한 번과 같다.
+# 그런 것은 바쁠 때 반드시 빠진다. 한 번 돌리는 데 4~6분 — CI 왕복 한 번과 같다. 이미지 빌드만
+# 빼고 CI 가 보는 것을 다 본다.
 #
 #   scripts/before_push.sh
 #
-# 첫 실패에서 멈추지 않는다. CI 는 세 작업이 나란히 돌아 문제를 한 번에 보여 주는데,
+# 첫 실패에서 멈추지 않는다. CI 는 네 작업이 나란히 돌아 문제를 한 번에 보여 주는데,
 # 이쪽이 하나씩 멈추면 같은 대기를 여러 번 하게 된다.
 set -euo pipefail
 
@@ -170,11 +171,20 @@ step "vitest" vitest_all
 step "oxlint" oxlint_all
 step "build" vite_build
 
-# ── 5. 생성물 최신성 — **맨 끝이어야 한다** ─────────────────────────────
+# ── 5. 화면 끝까지 ──────────────────────────────────────────────────────
+#
+# 방금 빌드한 화면으로 — 진짜 브라우저가 임시 DB 와 시험 포트(8095 · 8096)에 세운 서버를
+# 누른다. 30초쯤. 실패한 화면은 `.work/e2e/shots/failed.png`. 브라우저가 없는 PC 라면 한 번
+# `.work/e2e/venv/bin/python -m playwright install chromium`.
+say "5. 화면 끝까지 (E2E)"
+e2e_run() { cd "$REPO" && "$PY" devtools/e2e/run.py --no-build; }
+step "브라우저로 화면 누르기" e2e_run
+
+# ── 6. 생성물 최신성 — **맨 끝이어야 한다** ─────────────────────────────
 #
 # 코드나 독스트링을 고친 뒤에 다시 뽑아야 한다. 먼저 뽑고 나중에 고치면 커밋된
 # 명세가 한 줄 뒤처지고, 그 한 줄 때문에 CI 를 한 번 더 돈다(실측).
-say "5. 생성물 (openapi.json · api 타입)"
+say "6. 생성물 (openapi.json · api 타입)"
 regen_openapi() { cd "$BACKEND" && "$PY" scripts/export_openapi.py; }
 regen_types() { cd "$FRONT" && npm run api:types; }
 openapi_clean() {

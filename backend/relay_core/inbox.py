@@ -1,4 +1,5 @@
-"""미해결 작업함 — 멈춘 실행의 미해결(`unresolved.json`)을 사람이 풀 모양으로.
+"""미해결 작업함 — 마지막 실행의 미해결(`unresolved.json`)을 사람이 풀 모양으로. 미해결은
+실행을 멈추지 않는다 — 그 칸만 전송 보류로 두고 나머지는 보낸다(`relay_core.withheld`).
 
     참조     「T 의 칸 F 값 'X'」 — 참조 대조(`match`)가 대상에서 못 찾은 원천 표기. 대상
              타입의 키를 골라 relay 사전에 올리고(`aliases`), 같은 목록으로 대표 플랫폼에
@@ -21,6 +22,7 @@ import re
 import unicodedata
 from dataclasses import dataclass, field
 from difflib import SequenceMatcher
+from pathlib import Path
 from typing import Any
 
 from relay_core.state import Workdir
@@ -31,6 +33,10 @@ _REFERENCE = re.compile(r"^(?P<owner>.+?) 의 칸 (?P<name>\S+) 값 (?P<text>(['
 _RELATION = "관계 "
 #: 객체의 값 갈림 — `f"{slug} {entry.key!r} 의 칸 {name}"`.
 _SPLIT = re.compile(r"^(?P<owner>\S+) (?P<key>(['\"]).*\3) 의 칸 (?P<name>\S+)$")
+#: 관계 속성의 값 갈림 — `f"관계 {src} -{relation}-> {dst} 의 칸 {name}"`.
+_EDGE_SPLIT = re.compile(
+    r"^관계 (?P<src>.*) -(?P<relation>[^\s>]+)-> (?P<dst>.*) 의 칸 (?P<name>\S+)$", re.S
+)
 #: 견줄 때 지우는 글자 — 띄어쓰기 · 이음표 · 괄호는 표기마다 다르게 쓴다.
 _NOISE = re.compile(r"[\s_\-/.·()\[\]]+")
 #: 이보다 낮은 점수는 후보로 내지 않는다 — 아무것이나 늘어놓으면 사람은 첫 줄을 고른다.
@@ -91,28 +97,78 @@ class Candidate:
     """누가 냈나 — 규칙(표기 견주기) · 대상(대상의 「여럿과 맞음」 후보) · GLM."""
 
 
-def blocked_run(work: Workdir) -> tuple[str, str] | None:
-    """미해결로 멈춘 **지금의** 실행 — (`runs/<때>`, 그 시각). 그 뒤에 실행이 지나갔거나 다른
-    까닭(받기 점검)으로 멈췄으면 None."""
+def open_run(work: Workdir) -> tuple[str, str] | None:
+    """미해결이 남은 **지금의** 실행 — (`runs/<때>`, 그 시각). 마지막으로 변환까지 간 실행에
+    미해결이 없으면 None. 받기 점검이 멈춘 동안도 None 이다 — 그 뒤의 원천을 아직 변환하지
+    않았으니, 먼저 볼 것은 받기 점검이다."""
     state = work.load_state()
+    if state.held:
+        return None
     history = [one for one in state.history if one.get("event") != "reconciled"]
-    if not history or state.held:
-        return None
-    last = history[-1]
+    last = history[-1] if history else {}
+    if last.get("event") != "blocked" or not last.get("run"):
+        # 전송 보류의 보고가 마지막으로 변환까지 간 실행을 말한다(`relay_core.withheld`).
+        last = work.read_json("withheld.json") or {}
     run = str(last.get("run") or "")
-    if last.get("event") != "blocked" or not run:
-        return None
-    if not (work.path(run) / "unresolved.json").is_file():
+    if not run or not load(work.path(run)):
         return None
     return run, str(last.get("at") or "")
 
 
-def read(work: Workdir, run: str) -> list[dict[str, Any]]:
-    file = work.path(run) / "unresolved.json"
+def load(folder: Path) -> list[dict[str, Any]]:
+    """실행 폴더의 미해결 — 없으면(정리됨 · 미해결 없음) 빈 목록."""
+    file = folder / "unresolved.json"
     if not file.is_file():
         return []
     body = json.loads(file.read_text(encoding="utf-8"))
     return [one for one in body if isinstance(one, dict)] if isinstance(body, list) else []
+
+
+def read(work: Workdir, run: str) -> list[dict[str, Any]]:
+    return load(work.path(run))
+
+
+@dataclass(frozen=True)
+class Conflict:
+    """값 갈림 하나 — 비교가 그 칸을 대상의 값으로 둘 때 쓴다(`runner`)."""
+
+    owner: str
+    """타입 slug — 관계의 속성이면 「관계 <종류>」."""
+    key: str
+    """객체의 식별자 — 관계면 「출발 -> 도착」."""
+    name: str
+    options: tuple[str, ...]
+    link: bool = False
+
+
+def conflicts(unresolved: list[dict[str, Any]]) -> list[Conflict]:
+    """미해결 중 값 갈림 — 참조 대조의 미해결은 뺀다(변환하지 못한 값으로 따로 센다,
+    `unread`). **읽지 못하는 글이 하나라도 있으면 `ValueError`** — 어느 객체의 어느 칸인지
+    모른 채 보내면 그 칸의 대상 값이 지워진다."""
+    out: list[Conflict] = []
+    for one in unresolved:
+        what = str(one.get("what") or "")
+        if not one.get("options") and _REFERENCE.match(what):
+            continue
+        shown = tuple(
+            str(option.get("value") if isinstance(option, dict) else option)
+            for option in one.get("options") or []
+        )
+        edge = _EDGE_SPLIT.match(what) if what.startswith(_RELATION) else None
+        if edge is not None:
+            ends = f"{edge['src']} -> {edge['dst']}"
+            owner = f"{_RELATION}{edge['relation']}"
+            out.append(Conflict(owner, ends, edge["name"], shown, link=True))
+            continue
+        place = _SPLIT.match(what)
+        if place is None:
+            raise ValueError(what)
+        try:
+            key = str(ast.literal_eval(place["key"]))
+        except (ValueError, SyntaxError):
+            raise ValueError(what) from None
+        out.append(Conflict(place["owner"], key, place["name"], shown))
+    return out
 
 
 def _specs(body: dict[str, Any]) -> dict[tuple[str, str], dict[str, Any]]:

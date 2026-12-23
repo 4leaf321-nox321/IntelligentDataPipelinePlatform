@@ -583,7 +583,7 @@ export function ReconcileSection({
         )}
       </dl>
 
-      {admin && !detail.draft && (
+      {admin && !detail.draft && !detail.ended && (
         <ReconcileActions detail={detail} report={shown} onQueued={onQueued} />
       )}
       {!admin && (
@@ -598,7 +598,9 @@ export function ReconcileSection({
           hint={
             detail.draft
               ? '초안은 실행되지 않으므로 비교할 기준 출력이 없습니다. 정의 버전을 사용하고 첫 적용을 완료한 후부터 대조합니다.'
-              : schedule === '수동'
+              : detail.ended
+                ? '사용을 종료한 파이프라인은 대조하지 않습니다.'
+                : schedule === '수동'
                 ? admin
                   ? '[대조]를 클릭하면 대상 SP의 객체 · 관계를 조회해 기준 출력과 비교합니다. 대상에는 아무것도 전송하지 않습니다.'
                   : '시스템 관리자가 대조하면 여기에 결과가 표시됩니다.'

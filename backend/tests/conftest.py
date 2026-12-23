@@ -195,6 +195,26 @@ def _fresh_login_addresses() -> None:
     services._ADDRESS_FAILURES.clear()
 
 
+@pytest.fixture(autouse=True)
+def _fresh_target_asks() -> None:
+    """대상에 적용 여부를 언제 물었는지, 어느 대상이 닿지 않았는지는 30초 동안 기억한다
+    (`relay.services._asked` · `_down`). 시험의 대상은 거의 모두 같은 주소(닿지 않는 포트)라,
+    앞 시험이 남긴 「닿지 않음」 에 뒤 시험이 묻지 않고 넘어가 순서에 따라 떨어졌다
+    (2026-12-23)."""
+    from app.modules.relay import services
+
+    services._asked.clear()
+    services._down.clear()
+
+
+@pytest.fixture(autouse=True)
+def _fresh_timer_watch() -> None:
+    """타이머의 마지막 바퀴를 언제부터 보고 있었나는 이 프로세스가 기억한다(`relay.pulse`)."""
+    from app.modules.relay import pulse
+
+    pulse._watching = None
+
+
 @pytest.fixture
 def db() -> Iterator[Session]:
     session = SessionLocal()

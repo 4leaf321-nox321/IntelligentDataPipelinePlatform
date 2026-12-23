@@ -143,6 +143,20 @@ def test_보정_계획은_어긋난_줄과_닿는_선을_싣고_잠긴_타입이
     assert work.load_state().applied_run == baseline
 
 
+def test_보정_계획은_기준이_빈_칸을_건드리지_않는다(tmp_path: Path) -> None:
+    """대조가 견주지 않아 보고에도 없는 칸이다 — `null` 로 실으면 대상은 비운다."""
+    work, fake = Workdir(tmp_path / "work", "t"), FakeSubmitter()
+    pipeline = _pipeline(tmp_path, [{**ROWS[0], "kind": ""}, *ROWS[1:]])
+    assert runner.run(pipeline, work, fake).status == "planned"  # type: ignore[arg-type]
+    assert runner.apply(pipeline, work, fake).status == "applied"  # type: ignore[arg-type]
+    items = [_item("M1", "딴 이름", "대상에만 있는 값"), *SAME[1:]]
+    outcome = resync(pipeline, work, FakeReader({"plm_model": items}, {}), fake)  # type: ignore[arg-type]
+    assert outcome.status == "planned", outcome.message
+    body = json.loads((fake.previews[-1] / "objects/plm_model.json").read_text("utf-8"))
+    (row,) = body["rows"]
+    assert (row["key"], row["label"]) == ("M1", "갤럭시") and "model_kind" not in row
+
+
 def test_잠기지_않은_타입의_대상에만은_사람이_정한다(tmp_path: Path) -> None:
     pipeline, work, fake = _applied(tmp_path)
     reader = FakeReader({"plm_model": [*SAME, _item("M9", "사람이 만든 것", "양산")]}, {})

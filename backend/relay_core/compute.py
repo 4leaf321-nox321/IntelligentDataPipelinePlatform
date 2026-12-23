@@ -14,7 +14,8 @@
   옛 값으로 남아 비교가 섞인다. 미러에는 원천 그대로가 남는다.
 - 차례대로 계산한다 — 뒤의 칸이 앞의 계산 칸을 읽어도 된다. 어댑터의 열 이름과 겹치면 안 된다.
 - 못 바꾸는 값(숫자가 아님 · 날짜 모양이 아님)은 **빈 값**이 된다 — 짐작해서 채우지 않는다.
-  레시피 시험의 보고서가 빈 칸을 센다.
+  레시피에는 원천이 비운 칸과 같아 보이므로, 못 바꾼 칸은 따로 말한다(`unread` — 비교가 대상의
+  값을 지우지 않게, `relay_core.unread`).
 - 시각(`datetime`)은 UTC 의 ISO(`2026-11-07T01:00:00Z`)로 낸다. 시각대가 없는 값은 `timezone`
   의 현지 시각으로 읽는다. `"output": "date"` 면 그 시각대의 날짜(`2026-11-07`).
 """
@@ -23,7 +24,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterable, Iterator, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Protocol
@@ -186,6 +187,30 @@ def _datetime(text: str, rule: Mapping[str, Any]) -> str:
     return moment.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def unread(row: Mapping[str, str], rules: Mapping[str, Mapping[str, Any]]) -> dict[str, str]:
+    """이 행(계산 칸을 이미 더한 것)에서 **값이 있는데 못 바꾼** 계산 칸 → 원천의 글자.
+
+    숫자 · 시각이 못 바꾼 것이고, 그것을 읽는 뒤의 계산도 못 바꾼 것이다 — 결합(`template`)은
+    그 자리가 빠진 채 값이 나온다. 첫 번째 값(`first`)은 다른 칸에서 값을 얻었으면 됐다."""
+    out: dict[str, str] = {}
+    for name, rule in rules.items():
+        text = ""
+        if "number" in rule or "datetime" in rule:
+            source = str(rule["number"] if "number" in rule else rule["datetime"])
+            raw = str(row.get(source) or "").strip()
+            text = out.get(source) or ("" if row.get(name) else raw)
+        elif "template" in rule:
+            used = _SLOT.findall(str(rule["template"]))
+            text = next((out[one] for one in used if one in out), "")
+        elif "replace" in rule:
+            text = out.get(str(rule["replace"]), "")
+        elif "first" in rule and not row.get(name):
+            text = next((out[str(one)] for one in rule["first"] if str(one) in out), "")
+        if text:
+            out[name] = text
+    return out
+
+
 def values_with(
     values: Mapping[str, str], rules: Mapping[str, Mapping[str, Any]]
 ) -> dict[str, str]:
@@ -224,15 +249,22 @@ class WithComputed:
 
     source: Rows
     rules: Mapping[str, Mapping[str, Any]]
+    lost: set[str] = field(default_factory=set)
+    """원천 표를 쓰며 못 바꾼 값이 나온 계산 칸 — 있으면 어느 행인지 찾는다(`unread`)."""
 
     def __len__(self) -> int:
         return len(self.source)
 
     def _rows(self) -> Iterator[SourceRecord]:
+        # 못 바꿀 수 있는 계산(숫자 · 시각)이 없으면 볼 것도 없다.
+        fallible = any("number" in one or "datetime" in one for one in self.rules.values())
         for one in self.source.rows():
+            values = values_with(one.values, self.rules)
+            if fallible:
+                self.lost.update(unread(values, self.rules))
             yield SourceRecord(
                 key=one.key,
-                values=values_with(one.values, self.rules),
+                values=values,
                 updated_at=one.updated_at,
                 deleted=one.deleted,
             )

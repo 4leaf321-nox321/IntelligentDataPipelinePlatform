@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import uuid
+from datetime import date
 from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 
 class MapNode(BaseModel):
@@ -15,8 +17,9 @@ class MapNode(BaseModel):
     sub: str = ""
     """이름 아래 작은 글 — 주소 · 판 · 마지막 실행."""
     status: str = ""
-    """파이프라인: ok · pending · blocked · failed · broken · never. 대상: ok · unreachable ·
-    mismatch · draft(초안만 보내는 곳 — 묻지 않았다)."""
+    """파이프라인: ok · pending · blocked · late · failed · broken · never · draft · stopped ·
+    ended. 대상: ok · unreachable · mismatch · draft(초안만 보내는 곳) · ended(사용을 종료한
+    것만 보내던 곳) — 뒤의 둘은 묻지 않았다."""
     status_label: str = ""
     link: str = ""
     """눌렀을 때 갈 곳 — 파이프라인 상세, 대기 계획(대상 SP 의 작업 화면) …"""
@@ -36,6 +39,19 @@ class RelayMap(BaseModel):
     nodes: list[MapNode]
     edges: list[MapEdge]
     problems: list[str] = Field(default_factory=list)
+
+
+class RelayHealth(BaseModel):
+    """중계가 돌고 있나 — 사내 모니터링이 로그인 없이 읽는다(`pulse.health`)."""
+
+    status: str
+    """`ok` · `stopped`(HTTP 503)."""
+    stopped: list[str] = []
+    """멈춘 것 — `timer`(실행 주기 타이머) · `worker`(작업 워커)."""
+    timer_checked_at: str | None = None
+    """타이머가 마지막으로 한 바퀴를 끝낸 때 — 기록이 없으면(설치 직후) None."""
+    worker_seen_at: str | None = None
+    workers: int = 0
 
 
 class AlertWebhookOut(BaseModel):
@@ -62,7 +78,12 @@ class OverviewItem(BaseModel):
     system: str = ""
     target: str = ""
     reason: str = ""
-    """상태 라벨 외에 볼 것 — 실패 · 지연 · 수신 검증의 사유, 계획 건수, 불일치 건수."""
+    """상태 라벨 외에 볼 것 — 실패 · 지연 · 수신 검증의 사유, 계획 건수, 불일치 건수, 늘어난
+    전송 보류 건수."""
+    drift: bool = False
+    """마지막 대조가 불일치 · 대조 실패다."""
+    withheld_new: int = 0
+    """전송 보류가 마지막 적용 이후 늘어난 건수(`relay_core.withheld`)."""
     link: str = ""
     last_job_at: str | None = None
 
@@ -83,12 +104,14 @@ class RelayOverview(BaseModel):
 
     generated_at: str
     total: int
+    """파이프라인 수 — 사용을 종료한 것(`counts.ended`)은 빼고."""
     counts: dict[str, int]
     """상태별 파이프라인 수 — `{ok: 40, failed: 2, …}`."""
     labels: dict[str, str]
     """상태의 화면 라벨 — `{failed: "실패", …}`."""
     attention: list[OverviewItem]
-    """급한 차례 — 실패 · 정의 오류 · 중단 · 지연 · 회수 후 중지 · 적용 대기, 그다음 불일치."""
+    """급한 차례 — 실패 · 정의 오류 · 중단 · 지연 · 회수 후 중지 · 적용 대기, 그다음 불일치 ·
+    전송 보류 증가."""
     targets: list[OverviewTarget] = Field(default_factory=list)
     problems: list[str] = Field(default_factory=list)
 
@@ -105,6 +128,16 @@ class LineageStep(BaseModel):
     transform: str
 
 
+class RetryOut(BaseModel):
+    """실패한 타이머 실행의 자동 재시도(`RELAY_RETRY_MINUTES`)."""
+
+    number: int
+    """몇 번째 재시도인가(1부터)."""
+    of: int
+    at: str
+    """이때 뒤 타이머의 첫 차례에 넣는다."""
+
+
 class RelayJob(BaseModel):
     id: str
     kind: str
@@ -113,6 +146,111 @@ class RelayJob(BaseModel):
     finished_at: str | None = None
     summary: str = ""
     error: str | None = None
+    retry: int = 0
+    """몇 번째 자동 재시도인가 — 0 이면 재시도가 아니다."""
+    follow: int = 0
+    """몇 번째 후속 실행인가 — 다른 파이프라인이 적용된 뒤 타이머가 한 번 더 돌린 것."""
+
+
+class WithheldExample(BaseModel):
+    text: str
+    """원천의 값 — 시스템 관리자에게만 보인다."""
+    rows: int
+
+
+class WithheldPlace(BaseModel):
+    """변환하지 못한 값 · 값 충돌 — 자리(타입의 속성 · 관계의 끝)와 사유마다 한 줄."""
+
+    owner: str
+    """타입 — 관계면 「관계 <종류>」."""
+    name: str
+    """속성 — `key`(식별자) · `label`(이름) · 관계의 `src` · `dst`."""
+    why: str
+    rows: int
+    """변환하지 못한 원천 행의 수, 값 충돌이면 객체(선)의 수."""
+    kinds: int = 0
+    """서로 다른 원천 값의 수."""
+    more: bool = False
+    """서로 다른 값이 너무 많아 `kinds` 를 다 세지 않았다."""
+    kept: int = 0
+    """그 가운데 기준에 있던 값(객체 · 관계)을 대상에 그대로 둔 수."""
+    examples: list[WithheldExample] = Field(default_factory=list)
+
+
+class WithheldRow(BaseModel):
+    key: str
+    why: str
+    """대상의 응답."""
+
+
+class WithheldRefusal(BaseModel):
+    """대상이 거부한 행 — 타입(관계 종류)마다 한 줄."""
+
+    owner: str
+    gone: bool = False
+    """삭제(사용 중지 · 관계 해제)를 거부했다."""
+    rows: int
+    examples: list[WithheldRow] = Field(default_factory=list)
+
+
+class WithheldOut(BaseModel):
+    """전송 보류(`relay_core.withheld`) — 마지막으로 비교까지 간 실행이 보내지 않고 남긴 것."""
+
+    at: str = ""
+    run: str = ""
+    count: int
+    before: int = 0
+    """마지막 적용 때의 건수 — 이보다 늘었으면 확인할 것이다."""
+    unread: int = 0
+    """변환하지 못한 값."""
+    conflicts: int = 0
+    """값 충돌."""
+    refused: int = 0
+    """대상이 거부한 행."""
+    kept: int = 0
+    """기준에 있던 값을 대상에 그대로 둔 수."""
+    awaiting: int = 0
+    """그 가운데 대상에 없는 객체를 가리켜 보내지 못한 수 — 그 객체가 들어가면 풀린다."""
+    follows: bool = False
+    """그 객체를 보내는 파이프라인의 계획이 적용되면 타이머가 다시 돌린다(후속 실행). 거짓이면
+    사람이 돌린다 — 실행 주기가 없거나 서버가 후속 실행을 쓰지 않는다."""
+    places: list[WithheldPlace] = Field(default_factory=list)
+    refusals: list[WithheldRefusal] = Field(default_factory=list)
+    examples_hidden: bool = False
+    """원천의 예시 값을 뺐다 — 원천의 날것은 관리자만 본다(`/sample` 과 같은 선)."""
+
+
+class OwnerOut(BaseModel):
+    """담당자(`owners.py`) — 이 파이프라인의 알림을 받는 사람."""
+
+    id: uuid.UUID
+    name: str
+    department: str = ""
+    """대표 소속 — 같은 이름을 가른다."""
+    active: bool = True
+    """거짓이면 정지된 계정이라 알림을 받지 못한다."""
+    admin: bool = False
+    """시스템 관리자인가 — 아무도 아니면 시스템 관리자에게도 함께 알린다."""
+
+
+class OwnersIn(BaseModel):
+    user_ids: list[uuid.UUID] = Field(default_factory=list, max_length=100)
+    """담당자 전부 — 빈 목록이면 지정하지 않은 것으로 돌아간다."""
+    approval: str = ""
+    """토큰(MCP)의 변경 — 사람이 대화에서 승인한 말(`approval.py`)."""
+
+
+class OwnerCandidate(BaseModel):
+    id: uuid.UUID
+    name: str
+    login: str
+    """로그인 아이디 — 같은 이름을 가른다."""
+    active: bool = True
+
+
+class OwnerCandidates(BaseModel):
+    people: list[OwnerCandidate]
+    total: int
 
 
 class PipelineDetail(BaseModel):
@@ -151,10 +289,20 @@ class PipelineDetail(BaseModel):
     """늦음의 까닭(`services.lateness`) — 일정대로라면 끝났어야 할 실행이 끝나지 않았다. 비면
     늦지 않았다."""
     definition_label: str = "파일"
-    """지금 서 있는 정의 — 「파일」 · 「판 N」(사용 중인 판) · 「초안 N」(사용 중인 판이
-    없는 새 것)."""
+    """지금 서 있는 정의 — 「파일」 · 「버전 N」(사용 중인 판) · 「버전 N(사용 종료)」 ·
+    「초안 N」(사용한 적이 없는 새 것)."""
+    retry: RetryOut | None = None
+    """마지막 실행이 실패했고 자동으로 다시 돌 차례가 있다 — 그 차례."""
     draft: bool = False
-    """사용 중인 정의가 없다 — 실행되지 않는다. 화면이 「사용」 을 권한다."""
+    """사용한 적이 없는 새 파이프라인 — 실행되지 않는다. 화면이 「사용」 을 권한다."""
+    ended: bool = False
+    """사용을 종료했다 — 실행되지 않는다. 버전을 다시 사용하면 이어서 돈다."""
+    owners: list[OwnerOut] = Field(default_factory=list)
+    """담당자 — 비었으면 시스템 관리자 전원이 알림을 받는다."""
+    overlaps: list[str] = Field(default_factory=list)
+    """타입 겹침 — 같은 대상의 같은 타입에 보내는 다른 파이프라인(`overlap.py`)."""
+    withheld: WithheldOut | None = None
+    """전송 보류 — 마지막 실행이 보내지 않은 항목. 없으면 None."""
     reconcile: dict[str, Any] | None = None
     target_version: str = ""
     """대상 SP 의 판(`/api/health`) — 못 닿았으면 빈 글."""
@@ -194,6 +342,8 @@ class TrendRow(BaseModel):
     """계획의 건수(객체 · 관계 합) — 비교까지 갔을 때만."""
     held: bool = False
     """받기 점검이 멈췄다."""
+    withheld: int | None = None
+    """전송 보류 건수 — 비교까지 갔고 보류한 것이 있을 때만."""
     stage: str | None = None
     """실패한 실행이 멈춘 단계 — 받기 · 미러 · 변환 · 비교 · 미리 보기."""
     memory: dict[str, float] | None = None
@@ -271,7 +421,7 @@ class SplitFieldOut(BaseModel):
 
 class InboxOut(BaseModel):
     run: str = ""
-    """미해결로 멈춘 실행(`runs/<때>`) — 없으면 빈 글(`note` 가 까닭)."""
+    """미해결이 있는 마지막 실행(`runs/<때>`) — 없으면 빈 글(`note` 가 까닭)."""
     at: str = ""
     note: str = ""
     recipe_label: str = ""
@@ -491,10 +641,32 @@ class SecretOut(BaseModel):
     updated_at: str | None = None
     updated_by: str | None = None
     forbidden: bool = False
+    kind: str = "value"
+    """`value`(값을 입력하는 것) · `cert`(서버의 인증서 파일 — 화면에서 바꾸지 않는다)."""
+    expires_at: str | None = None
+    """만료 시각 — 없으면 모르거나(`expires_basis` 도 없음) 만료가 없는 것."""
+    expires_basis: str | None = None
+    """어디서 알았나 — `target`(대상 SP) · `jwt`(값 안의 날짜) · `cert`(인증서) ·
+    `entered`(사람이 적음). None 이면 모른다."""
+    expires_stage: str = ""
+    """`soon`(만료 예정) · `expired`(만료됨) · `rejected`(대상이 거부함) · 빈 글."""
+    days_left: int | None = None
+    expires_on: str | None = None
+    """사람이 적은 만료일(`YYYY-MM-DD`)."""
 
 
 class SecretIn(BaseModel):
-    value: str = Field(min_length=1, max_length=8192)
+    value: str | None = Field(default=None, min_length=1, max_length=8192)
+    """비우면 만료일만 고친다(값은 그대로)."""
+    expires_on: date | None = None
+    """만료일(선택) — 그날까지 쓸 수 있는 것으로 본다. 비우면 만료일을 지운다."""
+
+    @model_validator(mode="after")
+    def _something(self) -> SecretIn:
+        """빈 본문이 적어 둔 만료일을 지우지 않게 — 지우려면 `expires_on: null` 을 보낸다."""
+        if self.value is None and "expires_on" not in self.model_fields_set:
+            raise ValueError("값이나 만료일을 입력하세요.")
+        return self
 
 
 class SecretRequestIn(BaseModel):
@@ -535,6 +707,9 @@ class TraceField(BaseModel):
     columns: list[str]
     value: Any = None
     """기준 출력의 값."""
+    kept: str = ""
+    """이 속성을 전송 보류하고 대상의 값을 둔 사유 — 기준 값은 그때의 것이고, 지금 원천의 값과
+    다를 수 있다. `key` 의 것이면 객체 전체를 두었다. 비면 보류하지 않았다."""
     seen: list[TraceSeen] = Field(default_factory=list)
 
 

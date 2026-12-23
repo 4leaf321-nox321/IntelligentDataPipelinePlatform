@@ -99,7 +99,13 @@ def test_일일_요약의_본문() -> None:
         for n in range(digest.LISTED + 2)
     ]
     items.append(
-        OverviewItem(slug="drift", status="ok", status_label="정상", reason="대상 불일치 3건")
+        OverviewItem(
+            slug="drift",
+            status="ok",
+            status_label="정상",
+            reason="대상 불일치 3건",
+            drift=True,
+        )
     )
     summary = RelayOverview(
         generated_at="",

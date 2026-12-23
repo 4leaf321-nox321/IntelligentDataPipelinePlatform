@@ -1,5 +1,5 @@
-"""미해결 작업함 — 멈춘 실행의 참조에 대상의 후보를 붙이고, 승인한 대응은 레시피 판 초안(relay
-사전)이 되고, relay 사전은 대표 플랫폼에 보낼 별칭 요청 목록으로 내려받는다.
+"""미해결 작업함 — 마지막 실행의 참조에 대상의 후보를 붙이고, 승인한 대응은 레시피 판
+초안(relay 사전)이 되고, relay 사전은 대표 플랫폼에 보낼 별칭 요청 목록으로 내려받는다.
 
 대상 SP 는 가짜다(`target_objects` · `_resolve_many`). 미해결은 틀의 모양 그대로 작업 폴더에
 둔다 — 그 모양을 진짜 변환으로 보는 것은 `tests/unit/test_relay_inbox.py`.
@@ -17,6 +17,7 @@ from fastapi.testclient import TestClient
 
 from app.config import get_settings
 from app.modules.relay import unresolved
+from relay_core import withheld
 from relay_core.inbox import TargetObject, as_objects
 from relay_core.llm import Llm
 from relay_core.state import State, Workdir
@@ -99,11 +100,17 @@ def _pipeline(registry: Path) -> str:
     return slug
 
 
-def _blocked(slug: str) -> None:
+def _left(slug: str, how: str) -> None:
+    """미해결을 남긴 마지막 실행 — 그 칸만 보류하고 나머지를 적용했거나(`applied`), 멈췄거나
+    (`blocked` — 읽지 못하는 미해결 · 옛 판이 남긴 상태)."""
     work = Workdir(get_settings().relay_work_dir, slug)
-    work.save_state(
-        State(history=[{"at": "2026-11-07T01:00:00Z", "event": "blocked", "run": RUN}])
-    )
+    at = "2026-11-07T01:00:00Z"
+    if how == "blocked":
+        work.save_state(State(history=[{"at": at, "event": "blocked", "run": RUN}]))
+    else:
+        work.save_state(State(history=[{"at": at, "event": "applied", "job_id": "job-1"}]))
+        report = withheld.Report(at, RUN, unread=2, conflicts=1)
+        work.write_json(withheld.FILE, report.to_json())
     folder = work.path(RUN)
     folder.mkdir(parents=True)
     (folder / "unresolved.json").write_text(
@@ -114,12 +121,14 @@ def _blocked(slug: str) -> None:
     work.path(f"work/{stamp}.recipe.table.json").write_text(json.dumps(RECIPE), "utf-8")
 
 
-def test_작업함은_멈춘_실행의_참조에_대상의_후보를_붙이고_값_갈림은_따로(
+@pytest.mark.parametrize("how", ["applied", "blocked"])
+def test_작업함은_마지막_실행의_참조에_대상의_후보를_붙이고_값_갈림은_따로(
     client: TestClient,
     admin: Signed,
     member: Signed,
     registry: Path,
     target: dict[str, set[str]],
+    how: str,
 ) -> None:
     slug = _pipeline(registry)
     url = f"/api/relay/pipelines/{slug}/unresolved"
@@ -127,7 +136,7 @@ def test_작업함은_멈춘_실행의_참조에_대상의_후보를_붙이고_�
     never = client.get(url, headers=admin.headers).json()
     assert never["references"] == [] and "실행하지 않았습니다" in never["note"]
 
-    _blocked(slug)
+    _left(slug, how)
     got = client.get(url, headers=admin.headers)
     assert got.status_code == 200, got.text
     body = got.json()
@@ -143,12 +152,13 @@ def test_작업함은_멈춘_실행의_참조에_대상의_후보를_붙이고_�
     assert split["options"] == ["모델 1", "모델 하나"] and split["rows"] == 2
     assert body["split_fields"] == [{"type_slug": "t_model", "field": "label", "entities": 1}]
 
-    # 실행이 지나가면 작업함은 빈다(까닭과 함께).
-    Workdir(get_settings().relay_work_dir, slug).save_state(
-        State(history=[{"at": "2026-11-07T02:00:00Z", "event": "nothing"}])
-    )
+    # 다음 실행이 미해결 없이 지나가면 작업함은 빈다(까닭과 함께).
+    work = Workdir(get_settings().relay_work_dir, slug)
+    work.save_state(State(history=[{"at": "2026-11-07T02:00:00Z", "event": "nothing"}]))
+    clean = withheld.Report("2026-11-07T02:00:00Z", "runs/20261107T020000000000Z")
+    work.write_json(withheld.FILE, clean.to_json())
     later = client.get(url, headers=admin.headers).json()
-    assert later["references"] == [] and "중단된 실행이 없습니다" in later["note"]
+    assert later["references"] == [] and "미해결이 없습니다" in later["note"]
 
 
 def test_승인한_대응은_레시피_판_초안이_되고_대상에_있는_키만_받는다(

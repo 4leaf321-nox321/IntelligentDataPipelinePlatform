@@ -15,10 +15,12 @@ import pytest
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.modules.relay import services
+from app.config import get_settings
+from app.modules.relay import alerts, services, webhook
 from app.modules.workspaces.models import Workspace
 from relay_core import reconcile, runner
 from relay_core.runner import Outcome
+from relay_core.state import Workdir
 from tests.api.conftest import Signed, _make_user, work_until
 from tests.api.test_relay import _definition, _slug
 from tests.api.test_relay_reconcile import _baseline, _Submitter
@@ -135,6 +137,104 @@ def test_사람이_시킨_실행은_그_사람에게_안_가고_다른_관리자
     assert _bell(db, other.email, slug) == [("relay.run.failed", f"{slug} 실행 실패")]
 
 
+def _pressed(client: Any, db: Session, slug: str, who: Signed) -> None:
+    """그 사람이 화면에서 [지금 실행]을 누른다."""
+    queued = client.post(f"/api/relay/pipelines/{slug}/run", json={}, headers=who.headers)
+    assert queued.status_code == 202, queued.text
+    work_until(db, uuid.UUID(queued.json()["job_id"]))
+
+
+def test_받을_사람이_시킨_사람뿐이었으면_다음_작업이_알린다(
+    client: Any, registry: Any, db: Session, admin: Signed, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """담당자가 자기 하나인 파이프라인을 눌러 보고 실패했다 — 아무에게도 안 갔는데 알린 것으로
+    적으면, 그날 밤부터의 실패를 끝까지 모른다."""
+    from app.modules.accounts.models import User
+
+    slug = _slug()
+    _definition(registry, slug)
+    monkeypatch.setenv("RELAY_T_TOKEN", "x")
+    me = db.scalar(select(User.id).where(User.email == admin.email))
+    path = f"/api/relay/pipelines/{slug}/owners"
+    assert client.put(path, json={"user_ids": [str(me)]}, headers=admin.headers).is_success
+    failed = ("relay.run.failed", f"{slug} 실행 실패")
+
+    _scripted(monkeypatch, slug, [RuntimeError("원천이 안 닿습니다")] * 5)
+    _pressed(client, db, slug, admin)
+    _pressed(client, db, slug, admin)
+    assert _bell(db, admin.email, slug) == []
+    _timer(db, services.RUN_KIND, slug)
+    _timer(db, services.RUN_KIND, slug)
+    _pressed(client, db, slug, admin)
+    assert _bell(db, admin.email, slug) == [failed]  # 한 번 들었으면 그대로인 것은 조용하다
+
+    # 웹훅으로 나갔으면 누군가는 들은 것이다.
+    other = _slug()
+    _definition(registry, other)
+    path = f"/api/relay/pipelines/{other}/owners"
+    assert client.put(path, json={"user_ids": [str(me)]}, headers=admin.headers).is_success
+    monkeypatch.setattr(webhook, "configured", lambda: True)
+    monkeypatch.setattr(webhook, "send", lambda **_k: True)
+    _scripted(monkeypatch, other, [RuntimeError("원천이 안 닿습니다")] * 2)
+    _pressed(client, db, other, admin)
+    _timer(db, services.RUN_KIND, other)
+    assert _bell(db, admin.email, other) == []
+
+
+def test_알린_상태를_적지_못해도_알림은_남고_하루에_한_번이다(
+    registry: Any, db: Session, admin: Signed, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """그 파이프라인의 작업 폴더에만 쓸 수 없다(누가 root 로 만들었다) — 적다가 던지면 화면의
+    알림이 함께 되돌아가고, 웹훅만 작업마다 나갔다."""
+    slug = _slug()
+    _definition(registry, slug)
+    monkeypatch.setenv("RELAY_T_TOKEN", "x")
+    write = Workdir.write_json
+
+    def denied(self: Workdir, name: str, body: Any) -> None:
+        if self.root.name == slug and name == alerts.FILE:
+            raise PermissionError(13, "Permission denied")
+        write(self, name, body)
+
+    monkeypatch.setattr(Workdir, "write_json", denied)
+    sent: list[str] = []
+    monkeypatch.setattr(webhook, "send", lambda **k: sent.append(k["title"]))
+    _scripted(monkeypatch, slug, [RuntimeError("Permission denied")] * 3)
+    for _ in range(3):
+        _timer(db, services.RUN_KIND, slug)
+    assert _bell(db, admin.email, slug) == [("relay.run.failed", f"{slug} 실행 실패")]
+    assert sent.count(f"{slug} 실행 실패") == 1
+
+
+def test_알린_상태의_파일이_깨졌으면_알린_적이_없는_것이다(
+    registry: Any, db: Session, admin: Signed, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """읽다가 던지면 그 파이프라인은 다시는 알리지 않고, 같은 원천 시스템의 묶음도 멈춘다."""
+    system = f"SYS-{_slug()}"
+    broken, other = _slug(), _slug()
+    for one in (broken, other):
+        _definition(registry, one, system=system)
+    monkeypatch.setenv("RELAY_T_TOKEN", "x")
+    work = Workdir(get_settings().relay_work_dir, broken)
+    (work.root / alerts.FILE).write_text('{"run": ', encoding="utf-8")
+    for one in (other, broken):
+        _scripted(monkeypatch, one, [RuntimeError("원천이 안 닿습니다")])
+        _timer(db, services.RUN_KIND, one)
+        assert _bell(db, admin.email, one) == [("relay.run.failed", f"{one} 실행 실패")]
+
+
+def test_웹훅_주소의_모양이_틀려도_화면의_알림은_간다(
+    registry: Any, db: Session, admin: Signed, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    slug = _slug()
+    _definition(registry, slug)
+    monkeypatch.setenv("RELAY_T_TOKEN", "x")
+    monkeypatch.setattr(get_settings(), "relay_alert_webhook_url", "http://[메신저/hook")
+    _scripted(monkeypatch, slug, [RuntimeError("원천이 안 닿습니다")])
+    _timer(db, services.RUN_KIND, slug)
+    assert _bell(db, admin.email, slug) == [("relay.run.failed", f"{slug} 실행 실패")]
+
+
 class _Down(FakeReader):
     def objects(self, type_slug: str) -> list[dict[str, Any]] | None:
         raise reconcile.ReconcileError("대상의 목록을 못 읽었습니다(502).")
@@ -152,7 +252,9 @@ def test_대조가_어긋나면_한_번_보정을_적용해_같아지면_한_번
     monkeypatch.setattr(reconcile, "Submitter", _Submitter)
     monkeypatch.setattr(runner, "Submitter", _Submitter)
 
-    _timer(db, services.RECONCILE_KIND, slug)  # 대상이 안 닿는다 → 대조 실패
+    _timer(db, services.RECONCILE_KIND, slug)  # 대상이 안 닿는다 — 재시도가 남아 아직 조용하다
+    assert _bell(db, admin.email, slug) == []
+    _timer(db, services.RECONCILE_KIND, slug, retry=3)  # 재시도도 모두 실패 → 대조 실패
     target = FakeReader({"plm_model": SAME[1:]}, {"plm_model": "plm"})
     readers[0] = target
     _timer(db, services.RECONCILE_KIND, slug)  # 어긋남 1건

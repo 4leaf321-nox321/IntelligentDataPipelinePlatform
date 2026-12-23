@@ -24,6 +24,8 @@ from app.modules.relay import (
     definitions,
     inbound,
     overview,
+    owners,
+    pulse,
     recipes,
     services,
     typeplan,
@@ -47,11 +49,15 @@ from app.modules.relay.schemas import (
     DiscoverIn,
     DraftIn,
     InboxOut,
+    OwnerCandidates,
+    OwnerOut,
+    OwnersIn,
     PipelineDetail,
     RecipeIn,
     RecipeOut,
     RecipeSaved,
     RecipeTestIn,
+    RelayHealth,
     RelayMap,
     RelayOverview,
     ScaffoldIn,
@@ -112,6 +118,17 @@ class TypePlanApplyIn(ApproveIn):
 class QueuedOut(BaseModel):
     job_id: str
     kind: str
+
+
+@router.get("/health", response_model=RelayHealth)
+def relay_health(response: Response, db: Session = Depends(get_db)) -> RelayHealth:
+    """중계가 돌고 있나 — 실행 주기 타이머 · 작업 워커가 멈췄으면 503. **로그인 없이** 읽는다:
+    둘 다 멈췄으면 안에서는 알릴 수 없어 사내 모니터링이 여기를 본다(`pulse.py`). 웹 서버만
+    보는 `/api/health` 는 그때도 정상이다."""
+    found = RelayHealth(**pulse.health(db))
+    if found.status != "ok":
+        response.status_code = 503
+    return found
 
 
 @router.get("/map", response_model=RelayMap)
@@ -195,18 +212,45 @@ def alert_webhook_test(user: User = Depends(require_system_admin)) -> AlertWebho
 
 @router.get("/pipelines/{slug}", response_model=PipelineDetail)
 def pipeline_detail(
-    slug: str, _: User = Depends(current_user), db: Session = Depends(get_db)
+    slug: str, user: User = Depends(current_user), db: Session = Depends(get_db)
 ) -> PipelineDetail:
-    return services.detail(db, slug)
+    """파이프라인 상세. **전송 보류의 예시 값은 관리자만** — 레시피가 변환하지 못한 원천의
+    날것이다(`/trace` · `/sample` 과 같은 선)."""
+    got = services.detail(db, slug)
+    if got.withheld is not None and not user.is_system_admin:
+        got.withheld.examples_hidden = True
+        for one in got.withheld.places:
+            one.examples = []
+    return got
+
+
+@router.put("/pipelines/{slug}/owners", response_model=list[OwnerOut])
+def pipeline_owners_put(
+    slug: str,
+    body: OwnersIn,
+    request: Request,
+    user: User = Depends(require_system_admin),
+    db: Session = Depends(get_db),
+) -> list[OwnerOut]:
+    """담당자를 정한다 — 이 파이프라인의 알림을 받을 사람(`owners.py`). 권한은 바뀌지 않는다.
+    화면의 사람이나, 대화에서 승인받은 토큰(`approval.py`)."""
+    return owners.put(db, user, request, slug, body.user_ids, approval=body.approval)
+
+
+@router.get("/owner-candidates", response_model=OwnerCandidates)
+def owner_candidates(
+    q: str = Query("", max_length=100, description="이름 또는 로그인 아이디의 일부"),
+    user: User = Depends(require_system_admin),
+    db: Session = Depends(get_db),
+) -> OwnerCandidates:
+    """담당자로 고를 사람 — 로그인 아이디가 나오므로 시스템 관리자만."""
+    return owners.candidates(db, user, q)
 
 
 def _queue(db: Session, user: User, kind: str, params: dict[str, Any]) -> QueuedOut:
     found = services.by_slug(params["slug"], db)  # 없는 파이프라인이면 넣기 전에 404
     if found.draft:
-        raise Conflict(
-            code("RELAY", 15),
-            f"{found.slug}의 정의가 아직 초안입니다. 정의 버전을 사용해야 실행됩니다.",
-        )
+        raise Conflict(code("RELAY", 15), services.unused(found))
     job = job_services.enqueue(db, kind=kind, params=params, user=user, workspace_id=None)
     db.commit()
     return QueuedOut(job_id=str(job.id), kind=kind)
@@ -294,8 +338,9 @@ def pipeline_apply(
         # 넣을 때만 보면 그 사이 실행이 바꾼 계획을 적용한다.
         params["plan"] = shown
     if approved.via_token:
+        found = services.by_slug(slug, db)
         pending = str(
-            ((services.read_state(slug) or {}).get("pending") or {}).get("job_id") or ""
+            ((services.state_of(found) or {}).get("pending") or {}).get("job_id") or ""
         )
         wanted = given.plan_job_id.strip()
         if not pending:
@@ -368,7 +413,7 @@ def pipeline_retract(
         retract.check(scope, body.action)
     except retract.RetractError as bad:
         raise AppError(code("RELAY", 44), str(bad), status=422) from None
-    state = services.read_state(slug) or {}
+    state = services.state_of(services.by_slug(slug, db)) or {}
     if not state.get("applied_run") and not state.get("pending"):
         raise Conflict(
             code("RELAY", 44), f"{slug}은 대상에 적용한 데이터가 없어 회수할 수 없습니다."
@@ -449,7 +494,7 @@ def pipeline_resume(
 
     work = Workdir(get_settings().relay_work_dir, slug)
     try:
-        message = retract.resume(work, applied, by=approved.by)
+        message = retract.resume(work, applied, by=approved.by, server=found.target_server)
     except retract.RetractError as refused:
         raise Conflict(code("RELAY", 43), str(refused)) from None
     audit.record(
@@ -518,7 +563,7 @@ def pipeline_trace(
 def pipeline_unresolved(
     slug: str, _: User = Depends(require_system_admin), db: Session = Depends(get_db)
 ) -> InboxOut:
-    """미해결로 멈춘 실행의 미해결 — 참조마다 대상의 후보, 값 갈림. **원천 표기가 그대로**
+    """마지막 실행의 미해결 — 참조마다 대상의 후보, 값 갈림. **원천 표기가 그대로**
     나오므로 시스템 관리자만. 대상에는 읽기만 한다."""
     return unresolved.read(db, slug)
 
@@ -865,7 +910,7 @@ def secret_put(
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     """비밀 입력 — **사람만**(화면). 값은 중계 폴더의 비밀 함에만 두고 다시 보이지 않는다."""
-    return relay_secrets.put(db, user, request, name, body.value)
+    return relay_secrets.put(db, user, request, name, body.value, body.expires_on)
 
 
 @router.delete("/secrets/{name}")
@@ -1006,6 +1051,22 @@ def definition_activate(
     return _definition_out(
         definitions.activate(db, user, request, slug, version, approval=given)
     )
+
+
+@router.post("/pipelines/{slug}/definitions/{version}/end", response_model=DefinitionOut)
+def definition_end(
+    slug: str,
+    version: int,
+    request: Request,
+    body: ApproveIn | None = None,
+    user: User = Depends(require_system_admin),
+    db: Session = Depends(get_db),
+) -> DefinitionOut:
+    """사용을 종료한다 — 화면의 사람이나, 대화에서 승인받은 토큰(`approval.py`). 대신할 버전
+    없이 물리므로 그 파이프라인은 실행 · 대조 · 푸시 수신을 멈춘다. 보낸 것과 작업 폴더는
+    그대로다."""
+    given = (body or ApproveIn()).approval
+    return _definition_out(definitions.end(db, user, request, slug, version, approval=given))
 
 
 @router.post("/pipelines/{slug}/definitions/{version}/discard", response_model=DefinitionOut)

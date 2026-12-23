@@ -15,18 +15,24 @@
              원인을 고친 뒤 「적용」 이 그 조각부터 다시 미리 본다.
     접기     일부만 들어간 채 원천이 바뀌면, 들어간 조각을 기준에 접어 넣고(`fold`)
              거기서 다시 견준다 — 안 그러면 들어간 것을 모른 채 견줘 무덤을 빠뜨린다.
+    잇기     옛 선을 끊은 뒤에야 맺을 수 있는 선(「하나만」 맺는 관계의 상대가 바뀜)은 크기와
+             상관없이 마지막 조각으로 옮긴다(`follow`, 까닭은 `relay_core.refused`).
 """
 
 from __future__ import annotations
 
 import json
+import re
 import shutil
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import IO, Any
 
 from relay_core import bundle, sp
-from relay_core.diff import _edge_id, _rows_by_type, write_batches
+from relay_core.diff import _edge_id, _rows_by_type, grave_edge, write_batches
+from relay_core.refused import Refused
+from relay_core.unread import carry, recall
 
 #: 조각 상한의 기본(MB) — 대상 SP 의 상한(100MB)보다 넉넉히 작게. SP 는 받은 묶음을 메모리에
 #: 다 올려 푼다. 객체는 개수에 비례해 들어간다(8MB · 모델 6.4만 개에 미리 보기 22초,
@@ -38,6 +44,9 @@ DEFAULT_MB = 8
 #: (5,000줄)와 같다.
 MAX_EDGES = 5000
 PARTS = "parts"
+_NUMBERED = re.compile(r" — 분할 번들 \d+/\d+$")
+#: 그 실행의 전송 보류 보고(`relay_core.withheld`) — 접은 기준에도 남긴다.
+WITHHELD = "withheld.json"
 #: 조각마다 머리(정의 · 묶음 칸 · 배치의 이름)에 남겨 두는 몫.
 _HEAD = 64 * 1024
 
@@ -69,6 +78,8 @@ class Split:
     """보내는 본문 전체의 바이트(나누지 않았으면 파일로 잰 크기일 수 있다)."""
     digest: str = ""
     """전체 묶음의 지문 — 나눴을 때만(대기 계획과 같은 것인지 견준다)."""
+    after: int = 0
+    """옛 선을 끊은 뒤에 맺으려고 마지막 조각으로 옮긴 선의 수(`follow`)."""
 
 
 @dataclass
@@ -262,23 +273,43 @@ def _graves(run: Path) -> dict[str, Any]:
 
 
 def _number(folder: Path, manifest: dict[str, Any], number: int, total: int) -> None:
-    """조각의 이름 · 번호 — 다 나눈 뒤에야 조각 수를 안다."""
+    """조각의 이름 · 번호 — 다 나눈 뒤에야 조각 수를 안다. 이미 붙은 번호는 바꾼다."""
     file = folder / sp.pipeline.MANIFEST
     head = json.loads(file.read_text(encoding="utf-8"))
-    head["title"] = f"{manifest.get('title') or '번들'} — 분할 번들 {number}/{total}"
+    title = _NUMBERED.sub("", str(manifest.get("title") or "번들"))
+    head["title"] = f"{title} — 분할 번들 {number}/{total}"
     head["part"] = {"number": number, "total": total}
     file.write_text(json.dumps(head, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
-def _grave_edge(grave: dict[str, Any]) -> tuple[Any, ...]:
-    """선 무덤의 정체 — `diff._edge_id` 와 같은 차례(기간이 없으면 None)."""
-    return (
-        grave.get("src"),
-        grave.get("relation"),
-        grave.get("dst"),
-        grave.get("valid_from"),
-        grave.get("valid_to"),
+def follow(
+    send: Path, folders: Sequence[Path], at: int, rows: Iterable[Refused]
+) -> list[Path]:
+    """조각 `folders[at]` 의 선 가운데 `rows` 를 **마지막 조각**으로 — 앞의 조각들이 옛 선을
+    끊은 뒤에 미리 본다. 나누지 않은 묶음이면 `folders` 는 `[send]` 이고, 그것이 첫 조각이
+    된다. 늘어난 조각 전부를 돌려준다. 한 조각에서 옮긴 것이라 조각의 상한은 그대로 지킨다.
+
+    여기서는 옮겨 적기만 한다 — 원래 자리에서 빼는 것은 `refused.drop` 이다. 아직 넣지 않은
+    조각에는 번호를 다시 단다: 대상 화면에서 첫 조각을 승인하는 사람이 뒤가 더 있는지 알게."""
+    wanted = {(one.slug, one.ident) for one in rows}
+    by_type: dict[str, list[dict[str, Any]]] = {}
+    for batch in sp.pipeline.load(folders[at]).relations:
+        for row in batch.rows:
+            if isinstance(row, dict) and (batch.type_slug, _edge_id(row)) in wanted:
+                by_type.setdefault(batch.type_slug, []).append(row)
+    taken = len(list((send / PARTS).glob("*"))) if (send / PARTS).is_dir() else 0
+    part = send / PARTS / f"{taken + 1:03d}"
+    part.mkdir(parents=True)
+    order = write_batches(part, sp.pipeline.RELATIONS_DIR, by_type, {})
+    manifest = _manifest(send)
+    head = {**manifest, "objects_order": [], "relations_order": order}
+    (part / sp.pipeline.MANIFEST).write_text(
+        json.dumps(head, ensure_ascii=False, indent=2), encoding="utf-8"
     )
+    out = [*folders, part]
+    for number, folder in enumerate(out[at:], start=at + 1):
+        _number(folder, manifest, number, len(out))
+    return out
 
 
 def fold(baseline: Path | None, full: Path, applied: list[Path], out: Path) -> None:
@@ -303,12 +334,14 @@ def fold(baseline: Path | None, full: Path, applied: list[Path], out: Path) -> N
         slug: {_edge_id(row): row for row in rows}
         for slug, rows in _rows_by_type(now.relations).items()
     }
+    went: set[tuple[str, str]] = set()
     for folder in applied:
         part = sp.pipeline.load(folder)
         for slug, rows in _rows_by_type(part.objects).items():
             for row in rows:
                 key = str(row.get("key"))
                 objects.setdefault(slug, {})[key] = fresh.get(slug, {}).get(key, row)
+                went.add((slug, key))
         for slug, rows in _rows_by_type(part.relations).items():
             for row in rows:
                 ident = _edge_id(row)
@@ -317,7 +350,7 @@ def fold(baseline: Path | None, full: Path, applied: list[Path], out: Path) -> N
         for grave in graves.get("objects") or []:
             objects.get(str(grave.get("type_slug")), {}).pop(str(grave.get("key")), None)
         for grave in graves.get("relations") or []:
-            edges.get(str(grave.get("type_slug")), {}).pop(_grave_edge(grave), None)
+            edges.get(str(grave.get("type_slug")), {}).pop(grave_edge(grave), None)
 
     scratch = out.with_name(out.name + ".tmp")
     if scratch.exists():
@@ -341,9 +374,13 @@ def fold(baseline: Path | None, full: Path, applied: list[Path], out: Path) -> N
     (scratch / sp.pipeline.MANIFEST).write_text(
         json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8"
     )
-    for name in (sp.pipeline.ONTOLOGY, sp.pipeline.UNRESOLVED):
+    for name in (sp.pipeline.ONTOLOGY, sp.pipeline.UNRESOLVED, WITHHELD):
         if (full / name).exists():
             shutil.copyfile(full / name, scratch / name)
+    # 들어가지 않은 조각의 객체는 지난 기준의 줄 그대로다 — 못 읽은 칸도 그때의 것이다.
+    recall(full).remember(scratch)
+    here = ((slug, key) for slug, rows in objects.items() for key in rows)
+    carry(scratch, recall(baseline), (one for one in here if one not in went))
     if out.exists():
         shutil.rmtree(out)
     scratch.rename(out)

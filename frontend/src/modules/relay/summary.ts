@@ -9,7 +9,7 @@
  * 굵기는 그룹에 든 파이프라인 몫의 합이다.
  */
 
-import { ATTENTION_STATUSES, needsAttention } from '@/modules/relay/board'
+import { ENDED, STATUS_ORDER, needsAttention } from '@/modules/relay/board'
 import type { MapEdge, MapNode } from '@/modules/relay/api'
 import { buildGraph, edgeWeight, nodesOfKind, pipelineRow } from '@/modules/relay/graph'
 import type { PipelineRow, RelayGraph } from '@/modules/relay/graph'
@@ -17,13 +17,11 @@ import type { PipelineRow, RelayGraph } from '@/modules/relay/graph'
 /** 파이프라인이 이보다 많으면 지도의 기본 보기는 요약이다. */
 export const SUMMARY_AT = 30
 
-const URGENT = [...ATTENTION_STATUSES, 'never', 'draft', 'ok'] as readonly string[]
-
 /** 가장 급한 상태의 노드 — 그 상태와 라벨을 그룹이 든다. */
 function worst(rows: PipelineRow[]): MapNode {
   const urgency = (status: string) => {
-    const index = URGENT.indexOf(status)
-    return index < 0 ? URGENT.length : index
+    const index = STATUS_ORDER.indexOf(status)
+    return index < 0 ? STATUS_ORDER.length : index
   }
   return rows
     .map((row) => row.node)
@@ -69,7 +67,11 @@ export function summaryGraph(graph: RelayGraph, visible: ReadonlySet<string> | n
       id,
       kind: 'pipeline',
       label: `파이프라인 ${rows.length.toLocaleString()}개`,
-      sub: attention ? `확인 필요 ${attention.toLocaleString()}건` : '모두 정상',
+      sub: attention
+        ? `확인 필요 ${attention.toLocaleString()}건`
+        : urgent.status === ENDED
+          ? '모두 사용 종료'
+          : '모두 정상',
       status: urgent.status,
       status_label: urgent.status_label,
       link: focusLink(system?.id ?? '', target?.id ?? ''),

@@ -184,14 +184,13 @@ export function keyColumnOf(picks: Picked[]): KeyColumn | null {
   }
 }
 
-export type ScheduleKind = 'manual' | 'daily' | 'every'
-
 export interface DefinitionForm {
   slug: string
   source: string
   system: string
   target: { name: string; server: string; token_env: string }
-  schedule: { kind: ScheduleKind; at: string; minutes: string }
+  /** 정의의 `schedule` 그대로(`ScheduleInput`) — 없으면 수동. */
+  schedule?: Record<string, unknown>
 }
 
 export function definitionOf(
@@ -212,8 +211,7 @@ export function definitionOf(
     },
   }
   if (computed && Object.keys(computed).length > 0) body.computed = computed
-  if (form.schedule.kind === 'daily') body.schedule = { daily_at: form.schedule.at }
-  if (form.schedule.kind === 'every') body.schedule = { every_minutes: Number(form.schedule.minutes) }
+  if (form.schedule) body.schedule = form.schedule
   return body
 }
 

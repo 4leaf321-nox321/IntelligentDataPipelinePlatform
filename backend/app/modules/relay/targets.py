@@ -16,17 +16,15 @@
 
 from __future__ import annotations
 
-import json
-import os
 from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
 from typing import Any
 
 from sqlalchemy.orm import Session
 
 from app.config import get_settings
+from app.modules.relay import shared
 
 FILE = "target-status.json"
 #: 한 번에 조회하는 대상 수 — 대상마다 3초(`services.PROBE_SECONDS`)가 걸려도 화면이 그 합만큼
@@ -38,34 +36,9 @@ WORKERS = 8
 Probe = Callable[[str, str, str], tuple[int, Any]]
 
 
-def _file() -> Path:
-    return get_settings().relay_work_dir.parent / FILE
-
-
 def load() -> dict[str, dict[str, Any]]:
     """저장된 상태 — `{주소: 항목}`. 없거나 읽지 못하면 빈 것(그러면 직접 조회한다)."""
-    file = _file()
-    if not file.is_file():
-        return {}
-    try:
-        body = json.loads(file.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
-    if not isinstance(body, dict):
-        return {}
-    return {str(key): one for key, one in body.items() if isinstance(one, dict)}
-
-
-def _save(entries: Mapping[str, dict[str, Any]]) -> None:
-    file = _file()
-    file.parent.mkdir(parents=True, exist_ok=True)
-    # 웹 프로세스와 타이머가 함께 쓸 수 있다 — 임시 파일 이름을 프로세스마다 달리해 바꿔
-    # 끼운다.
-    scratch = file.with_name(f"{file.name}.{os.getpid()}.tmp")
-    scratch.write_text(
-        json.dumps(dict(entries), ensure_ascii=False, indent=2), encoding="utf-8"
-    )
-    os.replace(scratch, file)
+    return {str(key): one for key, one in shared.read(FILE).items() if isinstance(one, dict)}
 
 
 def check(server: str, token: str, probe: Probe) -> dict[str, Any]:
@@ -109,7 +82,7 @@ def refresh(targets: Mapping[str, str], probe: Probe) -> dict[str, dict[str, Any
     with ThreadPoolExecutor(max_workers=min(WORKERS, len(items))) as pool:
         found = list(pool.map(lambda item: check(item[0], item[1], probe), items))
     checked = {server: entry for (server, _token), entry in zip(items, found, strict=True)}
-    _save({**load(), **checked})
+    shared.write(FILE, {**load(), **checked})
     return checked
 
 

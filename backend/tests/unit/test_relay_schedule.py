@@ -7,7 +7,15 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from relay_core.schedule import ScheduleError, check, due, label
+from relay_core.schedule import (
+    Retry,
+    ScheduleError,
+    check,
+    due,
+    label,
+    next_slot,
+    retry,
+)
 
 KST = timezone(timedelta(hours=9))
 
@@ -30,6 +38,99 @@ def test_모양을_본다() -> None:
             check(wrong)
 
 
+def test_요일과_여러_시각의_모양() -> None:
+    """같은 뜻은 한 모양으로 — 판을 견줄 때 차례만 다른 것이 바뀐 것으로 보이지 않게."""
+    assert check({"daily_at": ["18:00", "06:00", "18:00"]}) == {"daily_at": ["06:00", "18:00"]}
+    assert check({"daily_at": ["01:00"]}) == {"daily_at": "01:00"}
+    assert check({"daily_at": "01:00", "weekdays": ["금", "mon"]}) == {
+        "daily_at": "01:00",
+        "weekdays": ["mon", "fri"],
+    }
+    assert check({"every_minutes": 30, "weekdays": "sun"}) == {
+        "every_minutes": 30,
+        "weekdays": ["sun"],
+    }
+    # 일곱이 다면 요일을 가리지 않는 것이다.
+    assert check({"daily_at": "01:00", "weekdays": list("일월화수목금토")}) == {
+        "daily_at": "01:00"
+    }
+    for wrong, said in (
+        ({"daily_at": []}, "HH:MM"),
+        ({"daily_at": ["01:00", "1시"]}, "1시"),
+        ({"daily_at": "01:00", "every_minutes": 60}, "중 하나"),
+        ({"weekdays": ["mon"]}, "중 하나"),
+        ({"daily_at": "01:00", "weekdays": []}, "요일 목록"),
+        ({"daily_at": "01:00", "weekdays": ["평일"]}, "schedule.weekdays"),
+        ({"daily_at": "01:00", "days": ["mon"]}, "days"),
+        ({"every_minutes": True}, "정수"),
+    ):
+        with pytest.raises(ScheduleError, match=re.escape(said)):
+            check(wrong)
+
+
+def test_실행_주기의_이름() -> None:
+    for spec, said in (
+        ({"daily_at": "01:00"}, "매일 01:00"),
+        ({"daily_at": ["06:00", "18:00"]}, "매일 06:00, 18:00"),
+        ({"daily_at": "01:00", "weekdays": ["mon", "fri"]}, "매주 월·금 01:00"),
+        ({"daily_at": ["01:00", "13:00"], "weekdays": ["sun"]}, "매주 일요일 01:00, 13:00"),
+        ({"every_minutes": 60, "weekdays": ["mon", "tue"]}, "60분마다(월·화)"),
+        ({"every_minutes": 60, "weekdays": ["sun"]}, "60분마다(일요일)"),
+    ):
+        assert label(check(spec)) == said
+
+
+def test_하루에_여러_시각() -> None:
+    twice = {"daily_at": ["06:00", "18:00"]}
+    morning = _at("2026-11-05T06:02:00")
+    assert not due(twice, morning, _at("2026-11-05T17:59:00"))
+    assert due(twice, morning, _at("2026-11-05T18:00:00"))
+    # 멈췄다 돌아오면 놓친 시각이 몇 개든 한 번이다.
+    back = _at("2026-11-07T09:00:00")
+    assert due(twice, morning, back) and not due(twice, back, _at("2026-11-07T17:00:00"))
+    assert next_slot(twice, morning) == _at("2026-11-05T18:00:00")
+    assert next_slot(twice, _at("2026-11-05T18:00:00")) == _at("2026-11-06T06:00:00")
+
+
+def test_고른_요일에만() -> None:
+    """2026-11-05 는 목요일이다."""
+    weekly = {"daily_at": "01:00", "weekdays": ["mon", "fri"]}
+    monday, friday = _at("2026-11-02T01:03:00"), _at("2026-11-06T01:00:00")
+    assert not due(weekly, monday, _at("2026-11-05T12:00:00"))
+    assert not due(weekly, monday, _at("2026-11-06T00:55:00")) and due(weekly, monday, friday)
+    assert next_slot(weekly, monday) == friday
+    assert next_slot(weekly, friday) == _at("2026-11-09T01:00:00")
+    # 금요일을 놓쳤으면 돌아온 토요일에 갚는다 — 월요일까지 거르지 않는다.
+    assert due(weekly, monday, _at("2026-11-07T10:00:00"))
+    # 처음이면 그 요일의 첫 시각까지 기다린다(요일을 안 골랐으면 바로다).
+    assert not due(weekly, None, _at("2026-11-05T12:00:00"))
+    assert not due(weekly, None, _at("2026-11-06T00:55:00"))
+    assert due(weekly, None, friday) and due(weekly, None, _at("2026-11-06T23:00:00"))
+
+
+def test_간격도_고른_요일에만() -> None:
+    every = {"every_minutes": 60, "weekdays": ["mon", "fri"]}
+    monday = _at("2026-11-02T23:30:00")
+    assert not due(every, monday, _at("2026-11-03T00:30:00"))
+    assert not due(every, None, _at("2026-11-05T12:00:00"))
+    assert next_slot(every, monday) == _at("2026-11-06T00:00:00")
+    assert due(every, monday, _at("2026-11-06T00:00:00"))
+    assert next_slot(every, _at("2026-11-06T09:00:00")) == _at("2026-11-06T10:00:00")
+
+
+def test_쉬는_요일에는_늦었다고_하지_않는다() -> None:
+    from relay_core.schedule import late
+
+    weekly = {"daily_at": "01:00", "weekdays": ["mon"]}
+    monday = _at("2026-11-02T01:03:00")
+
+    def said(now: str) -> str:
+        return late(weekly, last=monday, waiting=None, now=_at(now), grace=timedelta(hours=3))
+
+    assert said("2026-11-08T23:00:00") == "" and said("2026-11-09T03:00:00") == ""
+    assert said("2026-11-09T05:00:00").startswith("11-09 01:00 예정 실행이")
+
+
 def test_매일_그_시각_뒤_첫_차례에_한_번() -> None:
     daily = {"daily_at": "01:00"}
     assert due(daily, None, _at("2026-11-05T00:30:00"))  # 처음이면 바로
@@ -44,6 +145,22 @@ def test_간격() -> None:
     every = {"every_minutes": 60}
     assert not due(every, _at("2026-11-05T01:00:00"), _at("2026-11-05T01:59:00"))
     assert due(every, _at("2026-11-05T01:00:00"), _at("2026-11-05T02:00:00"))
+
+
+def test_실패한_작업을_다시_넣을_차례() -> None:
+    ended, delays = _at("2026-12-23T01:20:00"), (10, 30)
+    tomorrow = _at("2026-12-24T01:00:00")
+    # 끝난 때부터 센다 — 재시도마다 정한 만큼.
+    first = retry(delays, number=0, ended=ended, next_at=tomorrow)
+    assert first == Retry(1, 2, ended + timedelta(minutes=10))
+    assert retry(delays, number=1, ended=ended, next_at=None) == Retry(
+        2, 2, ended + timedelta(minutes=30)
+    )
+    # 다 썼거나, 일정의 다음 차례가 먼저거나 같으면 하지 않는다. 비어 있으면 미사용이다.
+    assert retry(delays, number=2, ended=ended, next_at=tomorrow) is None
+    soon = ended + timedelta(minutes=10)
+    assert retry(delays, number=0, ended=ended, next_at=soon) is None
+    assert retry((), number=0, ended=ended, next_at=None) is None
 
 
 GRACE = timedelta(hours=3)

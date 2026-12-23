@@ -7,8 +7,10 @@
     시험   그 판으로 원천을 **받아 보고**(전량 · 저장 안 함), 대상의 판 · 토큰 · 타입을 보고,
            레시피(고른 판 › 켜진 판 › 같은 slug 의 정의 파일)로 바꿔 본다 — **대상에 아무것도
            안 보낸다.**
-    켜기   **사람이 화면에서만**(PAT 거절). 다음 실행부터 이 판이 돈다 — 같은 slug 의 정의
-           파일을 이긴다.
+    켜기   **사람이 정한다**(화면, 또는 대화에서 승인 — `approval`). 다음 실행부터 이 판이
+           돈다 — 같은 slug 의 정의 파일을 이긴다. 다른 파이프라인이 이미 채우는 타입을 또
+           채우게 되면 거절한다(`overlap`).
+    종료   쓰던 판을 물리고 대신할 판을 두지 않는다 — 그 파이프라인은 멈춘다(`end`).
 
 탐색 · 시험은 서버가 바깥에 닿는 일이라 울타리(`guard`)를 먼저 지난다.
 """
@@ -25,15 +27,16 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import Request
-from sqlalchemy import func, select, update
+from sqlalchemy import func, select, text, update
 from sqlalchemy.orm import Session
 
 from app.config import get_settings
 from app.modules.accounts.models import User
-from app.modules.relay import guard
+from app.modules.relay import guard, overlap
 from app.modules.relay.models import RelayDefinition
 from app.shared import audit
 from app.shared.errors import AppError, Conflict, Forbidden, NotFound, code
+from relay_core import baseline
 from relay_core.adapters.rest import Auth
 from relay_core.definition import (
     ADAPTERS,
@@ -43,6 +46,7 @@ from relay_core.definition import (
     check_adapter,
     check_body,
     env_names,
+    server_key,
 )
 from relay_core.describe import Described, describe, describe_body, find
 from relay_core.mirror import Mirror
@@ -108,17 +112,30 @@ def active(db: Session, slug: str) -> RelayDefinition | None:
     )
 
 
+#: 지도에 설 판을 고르는 차례 — 앞의 것이 이긴다.
+_STANDS = ("active", "retired", "draft")
+
+
 def current(db: Session) -> dict[str, RelayDefinition]:
-    """slug 마다 지도에 설 판 — 켜진 판, 없으면 가장 새 초안(켜진 적 없는 새 파이프라인)."""
+    """slug 마다 지도에 설 판 — 켜진 판, 없으면 **마지막으로 쓰던 판**(사용을 종료한
+    파이프라인 — 그 뒤에 지은 초안이 있어도 종료된 것이다), 그것도 없으면 가장 새 초안(켜진 적
+    없는 새 파이프라인)."""
     out: dict[str, RelayDefinition] = {}
     rows = db.scalars(
+        # 상태마다 하나씩만 — 지난 판은 파이프라인마다 수십 개가 쌓인다.
         select(RelayDefinition)
-        .where(RelayDefinition.status.in_(("active", "draft")))
-        .order_by(RelayDefinition.version.desc())
+        .distinct(RelayDefinition.pipeline_slug, RelayDefinition.status)
+        .where(RelayDefinition.status.in_(_STANDS))
+        .order_by(
+            RelayDefinition.pipeline_slug,
+            RelayDefinition.status,
+            RelayDefinition.activated_at.desc().nulls_last(),
+            RelayDefinition.version.desc(),
+        )
     )
     for row in rows:
         held = out.get(row.pipeline_slug)
-        if held is None or (row.status == "active" and held.status != "active"):
+        if held is None or _STANDS.index(row.status) < _STANDS.index(held.status):
             out[row.pipeline_slug] = row
     return out
 
@@ -126,12 +143,16 @@ def current(db: Session) -> dict[str, RelayDefinition]:
 def describe_row(row: RelayDefinition, file: Described | None) -> Described:
     """판 하나를 비밀 없이 — 레시피는 같은 slug 의 정의 파일 것을 빌린다(있으면). 켜진 레시피
     판은 `services.catalog` 가 그 위에 얹는다."""
-    label = f"버전 {row.version}" if row.status == "active" else f"초안 {row.version}"
+    label = {
+        "active": f"버전 {row.version}",
+        "retired": f"버전 {row.version}(사용 종료)",
+    }.get(row.status, f"초안 {row.version}")
     found = describe_body(
         dict(row.body), path=Path(f"<정의 버전:{row.pipeline_slug}>"), base=None, origin=label
     )
     found.slug = row.pipeline_slug
     found.draft = row.status != "active"
+    found.ended = row.status == "retired"
     if file is not None and file.recipe is not None:
         from app.modules.relay import recipes
 
@@ -530,6 +551,7 @@ def activate(
     approved = approving.check(
         request, user, what="정의 버전의 사용", refused=14, approval=approval
     )
+    overlap.lock(db)  # 레시피 · 다른 파이프라인을 읽기 전에
     row = get(db, slug, version)
     if row.status == "active":
         return row
@@ -545,6 +567,9 @@ def activate(
         guard.check_source(kind, spec, guard.Fence())  # 파일 폴더는 켜는 사람도 못 넘는다
     if approved.via_token:
         _fenced_for_token(db, kind, spec, dict(row.body["target"]))
+    recipe, _label = _recipe_for(db, slug, None)
+    server = str(dict(row.body["target"]).get("server") or "").rstrip("/")
+    overlap.check(db, slug, server, overlap.types_of(recipe))
     before = active(db, slug)
     db.execute(
         update(RelayDefinition)
@@ -565,6 +590,62 @@ def activate(
     )
     approving.record(
         db, user, approved, action="definition.activate", target=slug, version=row.version
+    )
+    db.commit()
+    db.refresh(row)
+    return row
+
+
+def end(
+    db: Session,
+    user: User,
+    request: Request,
+    slug: str,
+    version: int,
+    *,
+    approval: str | None = None,
+) -> RelayDefinition:
+    """**사용 종료** — 사용 중인 버전을 물리고 대신할 버전을 두지 않는다. 그 파이프라인은 실행
+    · 대조 · 푸시 수신을 멈춘다(같은 slug 의 정의 파일이 있어도 그것이 대신 돌지 않는다 —
+    `current`). 작업 폴더 · 대상에 보낸 것 · 대기 계획은 그대로라, 버전을 다시 사용하면 이어서
+    돈다.
+
+    전에는 물릴 길이 없었다 — 파이프라인을 새것으로 바꾸려면 옛 레시피에서 타입을 빼야 했고,
+    그러면 다음 계획이 대상의 객체를 모두 사용 중지로 보낸다(2026-12-23)."""
+    from app.modules.relay import approval as approving
+    from app.modules.relay import services
+
+    approved = approving.check(
+        request, user, what="파이프라인의 사용 종료", refused=54, approval=approval
+    )
+    row = get(db, slug, version)
+    if row.status != "active":
+        raise Conflict(
+            code("RELAY", 17),
+            f"사용 중인 버전만 사용을 종료할 수 있습니다. 정의 버전 {version}은 사용 중이 "
+            "아닙니다.",
+        )
+    # 타이머가 차례가 된 실행을 넣는 것과 엇갈리지 않게 — 넣은 것을 여기서 보거나, 여기서
+    # 끝낸 것을 타이머가 본다.
+    db.execute(text("SELECT pg_advisory_xact_lock(hashtext(:k))"), {"k": services.DUE_LOCK})
+    if services.busy(db, slug):
+        # 도는 작업은 정의를 이미 읽어 끝까지 간다 — 종료했다고 한 뒤에 대상에 들어가면 안
+        # 된다.
+        raise Conflict(
+            code("RELAY", 43),
+            f"{slug}의 작업이 대기 중이거나 실행 중입니다. 작업이 끝난 후 사용을 종료하세요.",
+        )
+    row.status = "retired"
+    audit.record(
+        db,
+        action="relay.definition.end",
+        actor=user,
+        target_table="relay_definitions",
+        target_id=row.id,
+        target_label=f"{slug} 정의 버전 {row.version}",
+    )
+    approving.record(
+        db, user, approved, action="definition.end", target=slug, version=row.version
     )
     db.commit()
     db.refresh(row)
@@ -675,7 +756,11 @@ def _recipe_for(
     for path in find(root) if root.is_dir() else []:
         one = describe(path)
         if one.slug == slug and one.recipe is not None:
-            return json.loads(one.recipe.read_text(encoding="utf-8")), "정의 파일의 레시피"
+            try:
+                found = json.loads(one.recipe.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                return None, "정의 파일의 레시피(읽을 수 없음)"
+            return found, "정의 파일의 레시피"
     return None, ""
 
 
@@ -741,11 +826,7 @@ def _trial(
     out: dict[str, Any] = {"version": version, "problems": list(described.problems)}
 
     recipe_body, recipe_label = _recipe_for(db, slug, recipe_version)
-    wanted = [
-        str(one["type_slug"])
-        for one in (recipe_body or {}).get("types") or []
-        if "type_slug" in one
-    ]
+    wanted = overlap.types_of(recipe_body)
     wanted_relations = [
         str(one["relation"])
         for one in (recipe_body or {}).get("relations") or []
@@ -759,16 +840,18 @@ def _trial(
     if drafts:
         out["target"]["relation_drafts"] = drafts
     server = str(dict(body["target"]).get("server") or "").rstrip("/")
-    for other in services.catalog(db):
-        if other.draft or other.slug == slug or other.target_server != server:
-            continue
-        shared = sorted(set(wanted) & set(other.types))
-        if shared:
-            out["problems"].append(
-                f"{', '.join(shared)} 타입은 이미 {other.slug} 파이프라인이 같은 대상에 "
-                "전송합니다. 한 타입을 두 파이프라인이 전송하면 서로의 전송 데이터를 "
-                "삭제합니다. 한 파이프라인만 사용하세요."
-            )
+    was = services.read_state(slug) or {}
+    if baseline.moved(was, server) and (was.get("applied_run") or was.get("pending")):
+        out["problems"].append(
+            f"이 버전은 대상을 변경합니다({was['server']} → {server_key(server)}). 사용한 후 "
+            "첫 실행은 전체를 새 대상에 전송하며, 이전 대상에 전송한 데이터는 그대로 "
+            "남습니다. 이전 대상의 데이터를 정리하려면 이 버전을 사용하기 전에 [회수]하세요."
+        )
+    # 겹치는 버전의 사용은 거부된다(`overlap.check`) — 시험에서 먼저 말한다.
+    out["problems"] += [
+        f"{one.sentence()} {one.remedy()}"
+        for one in overlap.others(slug, server, wanted, services.catalog(db))
+    ]
 
     cap = get_settings().relay_trial_rows
     inbox, where = _push_inbox(slug) if kind == "push" else (None, "")
@@ -840,7 +923,7 @@ def _trial(
     work = Workdir(get_settings().relay_work_dir, slug)
     out["recipe"] = {
         "used": recipe_label,
-        "problems": recipes.problems_of(described, recipe_body),
+        "problems": recipes.review(described, recipe_body),
         **recipes.dry_run(
             mirror,
             recipe_body,
@@ -851,6 +934,7 @@ def _trial(
             # 울타리(`guard.check_target`)를 지난 대상 — 참조 대조가 그 식별자를 읽는다.
             target=(server, env.get(str(dict(body["target"]).get("token_env") or ""), "")),
             computed=dict(body.get("computed") or {}),
+            others=overlap.elsewhere(db, slug, server, wanted),
         ),
     }
     seen = out["recipe"].pop("_relations_seen", None)
@@ -903,7 +987,7 @@ def _intake_preview(body: dict[str, Any], slug: str, fetched: Any) -> dict[str, 
 
 
 def discard(db: Session, user: User, slug: str, version: int) -> RelayDefinition:
-    """초안을 버린다 — 초안만. 켜진 판이 없는 새 파이프라인은 초안을 다 버리면 지도에서
+    """초안을 버린다 — 초안만. 켜진 적 없는 새 파이프라인은 초안을 다 버리면 지도에서
     빠진다. 토큰도 된다(켜는 일이 아니다 — AI 가 자기 시험 초안을 치운다)."""
     row = get(db, slug, version)
     if row.status != "draft":

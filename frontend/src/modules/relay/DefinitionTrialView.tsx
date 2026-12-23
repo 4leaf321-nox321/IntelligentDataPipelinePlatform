@@ -14,7 +14,7 @@ import type {
   DefinitionTargetCheck,
   DefinitionTrial,
 } from '@/modules/relay/api'
-import { RecipeTrialView } from '@/modules/relay/RecipeTrialView'
+import { RecipeTrialView, recipeVerdict } from '@/modules/relay/RecipeTrialView'
 import { StatusBadge } from '@/shared/components/StatusBadge'
 import { Alert, AlertDescription, AlertTitle } from '@/shared/components/ui/alert'
 import {
@@ -59,14 +59,14 @@ export function trialBlocks(trial: DefinitionTrial): string[] {
   }
   const recipe = triedRecipe(trial)
   if (recipe?.error) out.push('레시피 변환 중단')
-  else if (recipe && !recipe.clean) out.push('레시피 미해결 있음')
   return out
 }
 
-/** 표의 배지 — 막힘 › 레시피 없음 › 깨끗함. */
-export function trialVerdict(trial: DefinitionTrial): 'clean' | 'blocked' | 'no_recipe' {
+/** 표의 배지 — 막힘 › 레시피 없음 › 전송 보류 있음 › 통과. */
+export function trialVerdict(trial: DefinitionTrial): 'clean' | 'withheld' | 'blocked' | 'no_recipe' {
   if (trialBlocks(trial).length > 0) return 'blocked'
-  return triedRecipe(trial) ? 'clean' : 'no_recipe'
+  const recipe = triedRecipe(trial)
+  return recipe ? recipeVerdict(recipe) : 'no_recipe'
 }
 
 const shown = (value: unknown): string => {

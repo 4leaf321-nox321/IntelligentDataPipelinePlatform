@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import uuid
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -17,9 +18,10 @@ from fastapi.testclient import TestClient
 from sqlalchemy.orm import Session
 
 from relay_core import reconcile, runner
+from relay_core.definition import Pipeline
 from relay_core.state import Workdir
 from tests.api.conftest import Signed, work_until
-from tests.api.test_relay import _definition, _slug
+from tests.api.test_relay import NOWHERE, _definition, _slug
 from tests.unit.test_relay_reconcile import SAME, FakeReader, _item
 from tests.unit.test_relay_rest import ROWS, FakeSubmitter, _pipeline
 
@@ -29,12 +31,19 @@ class _Submitter(FakeSubmitter):
         super().__init__()
 
 
+def _sending(tmp_path: Path, rows: list[dict[str, Any]]) -> Pipeline:
+    """정의(`_definition`)와 같은 대상에 보내는 파이프라인 — 대상이 다르면 작업이 기준을
+    버린다."""
+    made = _pipeline(tmp_path, rows)
+    return replace(made, target=replace(made.target, server=NOWHERE))
+
+
 def _baseline(tmp_path: Path, slug: str) -> Workdir:
     from app.config import get_settings
 
     work = Workdir(get_settings().relay_work_dir, slug)
     fake: Any = FakeSubmitter()
-    pipeline = _pipeline(tmp_path, [dict(one) for one in ROWS])
+    pipeline = _sending(tmp_path, [dict(one) for one in ROWS])
     assert runner.run(pipeline, work, fake).status == "planned"
     assert runner.apply(pipeline, work, fake).status == "applied"
     return work
@@ -166,7 +175,7 @@ def test_타이머는_적용_뒤_정한_시각에_대조를_한_번_넣는다(
     assert f"{slug}(대조)" not in services.enqueue_due(db, after)  # 이미 대기 중
 
     monkeypatch.setattr(get_settings(), "relay_reconcile_days", 0)
-    assert not services.reconcile_due(db, services.by_slug(slug, db), after)
+    assert services.reconcile_turn(db, services.by_slug(slug, db), after) is None
 
 
 def _finish(db: Session, slug: str, at: str, **result: Any) -> None:
@@ -242,9 +251,9 @@ def test_대조는_정의의_요일에_실행_적용이_끝난_뒤에_넣고_미
     )
     db.commit()
     sunday = datetime.fromisoformat("2026-11-15T04:05:00+00:00")
-    assert not services.reconcile_due(db, found, sunday)
+    assert services.reconcile_turn(db, found, sunday) is None
     _finish(db, slug, "2026-11-15T04:00:00+00:00", status="applied")
-    assert services.reconcile_due(db, found, sunday)
+    assert services.reconcile_turn(db, found, sunday) == 0
 
 
 class _Applying(_Submitter):
@@ -271,7 +280,7 @@ def test_대상에서_적용하는_중이면_대조_작업이_미루고_알림_�
     rows = [dict(one) for one in ROWS]
     rows[0] = {**rows[0], "name": "갤럭시 2", "updated_at": "2026-11-10T00:00:00Z"}
     fake: Any = FakeSubmitter()
-    assert runner.run(_pipeline(tmp_path, rows), work, fake).status == "planned"
+    assert runner.run(_sending(tmp_path, rows), work, fake).status == "planned"
     target = FakeReader({"plm_model": SAME}, {})
     monkeypatch.setattr(reconcile, "best_reader", lambda _target, _slugs: target)
     monkeypatch.setattr(reconcile, "Submitter", _Applying)

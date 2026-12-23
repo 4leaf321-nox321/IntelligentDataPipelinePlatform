@@ -4,7 +4,7 @@
 # 이름을 바꾼 사람이 CI 까지 고쳐야 한다면 그것을 빠뜨리는 날이 오고, 그날 CI 는
 # 옆 플랫폼의 DB 이름으로 돈다.
 #
-# **줄을 셋으로 나눴다.** 백엔드·프론트·이미지는 서로를 안 기다린다. 이미지 빌드가
+# **줄을 넷으로 나눴다.** 백엔드·프론트·E2E·이미지는 서로를 안 기다린다. 이미지 빌드가
 # 따로 있는 이유는 `apptainer.def` 가 깨져도 **릴리스를 만들 때까지 안 드러나기**
 # 때문이다 — 그때는 배포하려는 자리다.
 
@@ -173,6 +173,79 @@ jobs:
             echo "openapi.json 이 최신이 아닙니다. scripts/export_openapi.py 를 돌리고 커밋하세요."
             exit 1
           fi
+
+  # **진짜 브라우저로 화면을 끝까지 누른다**(`devtools/e2e/`). vitest 는 화면 조각을 가짜 API 로
+  # 본다 — 빌드한 화면이 진짜 서버와 맞물리는지, 한 화면에서 다음 화면으로 넘어가지는지는 여기서만
+  # 드러난다. 전에는 사람이 기억해서 돌렸다(2026-12-23 부터 CI 가 돌린다).
+  e2e:
+    name: 화면 끝까지 (E2E · Chromium)
+    runs-on: ubuntu-latest
+    # 보통 3분 안에 끝난다. 브라우저가 걸리면 기본값(6시간)까지 러너를 붙들지 않게.
+    timeout-minutes: 15
+
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+        ports:
+          - 5432:5432
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version-file: '.python-version'
+          cache: 'pip'
+          cache-dependency-path: |
+            backend/requirements.txt
+            devtools/e2e/requirements.txt
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version-file: '.node-version'
+          cache: 'npm'
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: 의존성
+        run: |
+          python -m pip install -r backend/requirements.txt
+          cd frontend && npm ci
+
+      # 시험이 찾는 자리(`.work/e2e/venv`)에 만든다 — 없으면 시험이 스스로 만들지만, 브라우저와
+      # 그 시스템 라이브러리는 여기서 깐다(`--with-deps` 는 sudo 가 된다).
+      - name: 브라우저 (Playwright · Chromium)
+        run: |
+          python -m venv .work/e2e/venv
+          .work/e2e/venv/bin/python -m pip install --quiet -r devtools/e2e/requirements.txt
+          .work/e2e/venv/bin/python -m playwright install --with-deps --only-shell chromium
+
+      # DB 이름은 시험이 정한다(매번 새로 만들고 끝나면 지운다). 여기서는 접속만 준다.
+      - name: 화면을 끝까지 누른다
+        env:
+          DATABASE_URL: postgresql+psycopg://postgres:postgres@localhost:5432/postgres
+        run: python devtools/e2e/run.py
+
+      # 실패한 화면은 글로 못 읽는다. `.work` 가 점으로 시작해 숨은 파일을 켜야 올라간다. 시험
+      # 관리자의 비밀번호 파일(admin.json)이 있는 폴더라 사진과 기록만 집어 올린다.
+      - name: 실패한 화면과 서버 기록
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: e2e-${{ github.sha }}
+          path: |
+            .work/e2e/shots/
+            .work/e2e/api.log
+            .work/e2e/mock.log
+          include-hidden-files: true
+          if-no-files-found: ignore
+          retention-days: 7
 
   image:
     name: 이미지 (apptainer 빌드)

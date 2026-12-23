@@ -126,6 +126,21 @@ def test_모인_객체는_원천_행을_모두_보이고_규칙과_원래_값을
     }
 
 
+def test_대상을_바꿨으면_옛_대상의_기준과_대조를_보이지_않는다(
+    applied: tuple[Workdir, Path],
+) -> None:
+    """상태는 「적용 이력 없음」 인데 출처만 옛 대상에 보낸 값을 기준이라 하면 어긋난다."""
+    work, recipe = applied
+    work.write_json(
+        "reconcile.json", {"at": "2026-12-23T00:00:00Z", "types": {"plm_task": {}}}
+    )
+    same = trace(work, recipe, "plm_task", "T1", server="http://SP.test:80/")
+    assert same.found and same.run and same.reconcile
+    moved = trace(work, recipe, "plm_task", "T1", server="http://new.test")
+    assert not moved.found and not moved.run and not moved.applied_at
+    assert moved.reconcile is None and moved.basis == "현재 미러" and moved.rows_total == 2
+
+
 def test_한_행의_객체는_참조_칸의_출처와_관계의_양쪽을_보인다(
     applied: tuple[Workdir, Path],
 ) -> None:

@@ -90,7 +90,8 @@ class Fence:
     hosts: frozenset[str] = frozenset()
     """설정(`RELAY_SOURCE_HOSTS`)의 주소 + 사용 중인 정의(초안 아닌 것)가 쓰는 주소."""
     bound: Mapping[str, frozenset[tuple[str, str]]] = field(default_factory=dict)
-    """사용 중인 정의가 쓰는 비밀의 이름 → 그 비밀이 실려 가는 (역할, host)."""
+    """사용 중이거나 사용을 종료한 정의가 쓰는 비밀의 이름 → 그 비밀이 실려 가는 (역할,
+    host)."""
     targets: frozenset[str] = frozenset()
     """**대상 SP 로** 닿아도 되는 주소 — `hosts` 에 더해 `RELAY_TARGET_HOSTS` · 화면에서 더한
     대상 주소(`relay/allow.py`). 이것만 있는 주소는 원천 주소로는 안 된다."""
@@ -123,7 +124,10 @@ def _uses(one: Described) -> list[tuple[str, str, str]]:
 def fence(found: Iterable[Described]) -> Fence:
     """설정의 주소 + **화면에서 더한 주소**(`relay/allow.py` — 재시작 없이) + **켜진 정의(파일
     · 켜진 판)** 가 쓰는 주소와 비밀 — 초안은 넣지 않는다. 대상 SP 만의 주소는 따로
-    (`targets`)."""
+    (`targets`).
+
+    사용을 종료한 정의는 주소를 더 열어 두지 않되 **비밀은 쓰던 곳에 그대로 묶는다** — 값은
+    아직 남아 있고, 풀어 주면 AI 가 지은 초안이 그 토큰을 다른 시스템으로 실어 보낼 수 있다."""
     from app.modules.relay import allow
 
     settings = get_settings()
@@ -132,7 +136,11 @@ def fence(found: Iterable[Described]) -> Fence:
     targets = set(settings.relay_target_host_list) | set(screen["target"])
     bound: dict[str, set[tuple[str, str]]] = {}
     for one in found:
-        if one.draft:
+        if one.draft and not one.ended:
+            continue
+        for name, role, host in _uses(one):
+            bound.setdefault(name, set()).add((role, host))
+        if one.ended:
             continue
         adapter = dict(one.body.get("adapter") or {})
         issuer = token_url(adapter)
@@ -140,8 +148,6 @@ def fence(found: Iterable[Described]) -> Fence:
         for url in (one.endpoint, one.target_server, issuer, *more):
             if url.startswith(REMOTE):
                 hosts.add(host_of(url))
-        for name, role, host in _uses(one):
-            bound.setdefault(name, set()).add((role, host))
     return Fence(
         frozenset(hosts),
         {k: frozenset(v) for k, v in bound.items()},
@@ -159,7 +165,7 @@ def check_secret(name: str, role: str, url: str, fenced: Fence) -> None:
     where = " · ".join(f"{r} {h}" for r, h in sorted(fenced.bound[name]))
     raise Forbidden(
         code("RELAY", 21),
-        f"{name}은 사용 중인 정의가 {where}에 사용하는 인증 정보입니다. {role} {host}에는 "
+        f"{name}은 정의가 {where}에 사용하는 인증 정보입니다. {role} {host}에는 "
         "전송할 수 없습니다. 해당 시스템의 토큰을 담을 환경 변수를 별도로 지정하세요.",
     )
 

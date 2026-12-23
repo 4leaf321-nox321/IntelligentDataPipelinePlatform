@@ -23,6 +23,7 @@ import {
   isSortKey,
   lastRunOf,
   needsAttention,
+  ownersOf,
   statusCounts,
 } from '@/modules/relay/board'
 import type { BoardFilter, BoardView } from '@/modules/relay/board'
@@ -30,6 +31,7 @@ import { BulkApply } from '@/modules/relay/BulkApply'
 import type { BulkApplyResult } from '@/modules/relay/BulkApply'
 import { DriftBadge } from '@/modules/relay/DriftBadge'
 import { buildGraph, pipelineRows } from '@/modules/relay/graph'
+import { WithheldBadge } from '@/modules/relay/WithheldBadge'
 import { useAuth } from '@/shared/auth/AuthContext'
 import { isSystemAdmin } from '@/shared/auth/roles'
 import { EmptyState } from '@/shared/components/EmptyState'
@@ -175,7 +177,7 @@ export default function PipelinesPage() {
               <Search className="text-muted-foreground absolute top-2 left-2 size-4" aria-hidden />
               <Input
                 aria-label="파이프라인 검색"
-                placeholder="파이프라인, 원천 시스템, API, 대상"
+                placeholder="파이프라인, 원천 시스템, API, 대상, 담당자"
                 className="pl-8"
                 value={filter.query}
                 onChange={(event) => set({ q: event.target.value })}
@@ -286,14 +288,20 @@ export default function PipelinesPage() {
                           {node.label}
                         </Link>
                         <p className="text-muted-foreground text-xs">{node.sub}</p>
+                        {ownersOf(row).length > 0 && (
+                          <p className="text-muted-foreground text-xs">담당자 {ownersOf(row).join(', ')}</p>
+                        )}
                       </TableCell>
                       <TableCell>
                         {systems.map((one) => one.label).join(', ') || '—'}
                         {endpoints.map((one) => (
-                          <p key={one.id} className="text-muted-foreground text-xs">
-                            {one.label}
-                            <span className="font-mono"> · {one.sub}</span>
-                          </p>
+                          <div key={one.id} className="text-muted-foreground max-w-72 text-xs">
+                            <p className="truncate">{one.label}</p>
+                            {/* 주소는 길다 — 다 보이면 상태 · 시각이 화면 밖으로 밀린다. */}
+                            <p className="truncate font-mono" title={one.sub}>
+                              {one.sub}
+                            </p>
+                          </div>
                         ))}
                       </TableCell>
                       <TableCell>{targets.map((one) => one.label).join(', ') || '—'}</TableCell>
@@ -301,9 +309,10 @@ export default function PipelinesPage() {
                         <span className="flex flex-wrap items-center gap-1.5">
                           <StatusBadge kind="relay_pipeline" value={node.status} />
                           <DriftBadge node={node} />
+                          <WithheldBadge node={node} />
                         </span>
                         {reason && (
-                          <p className="text-muted-foreground mt-0.5 line-clamp-2 max-w-xs text-xs" title={reason}>
+                          <p className="text-muted-foreground mt-0.5 line-clamp-2 max-w-xs min-w-56 text-xs whitespace-normal" title={reason}>
                             {reason}
                           </p>
                         )}

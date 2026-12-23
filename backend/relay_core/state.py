@@ -3,7 +3,8 @@
     mirror.json    원천 키마다 최신 행
     state.json     워터마크 · 지난번 **적용된** 출력 · 대기 중인 계획 · 받기 점검의 멈춤
     trend.json     실행마다 한 줄 — 받은 행 · 미러 · 계획의 건수 · 걸린 시간(실행 추이)
-    runs/<때>/     그 실행의 전체 출력(레시피 변환 결과)
+    runs/<때>/     그 실행의 전체 출력(레시피 변환 결과) — 대상에 그대로 둔 것이 있는 계획은
+                   그것을 얹은 `<때>-kept` 가 기준이 된다(`relay_core.kept`)
     sends/<때>/    대상에 보낸 것(바뀐 줄 · 무덤)
     work/          변환에 넣은 원천 표(CSV)
 
@@ -21,13 +22,14 @@ import os
 import re
 import shutil
 from collections.abc import Callable, Iterable, Iterator
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 from relay_core.adapters.base import Fetched
 from relay_core.intake import Tally
+from relay_core.kept import SUFFIX as KEPT
 from relay_core.mirror import Applied, Changes, Merge, Mirror, write_csv
 from relay_core.records import SourceRecord
 
@@ -53,10 +55,38 @@ class Pending:
     비면 그 조각은 아직 미리 보지 않았다(「적용」 이 미리 보고 잇는다)."""
     folded: int = 0
     """적용된 조각 중 기준(`applied_run`)에 이미 접어 넣은 수(`parts.fold`)."""
+    since: dict[str, str] = field(default_factory=dict)
+    """타입 → 이 계획에서 **처음** 들어간 때(`baseline.land`) — 나눠 보내는 사이에 다른
+    파이프라인이 그 타입을 보냈으면 앞서 들어간 조각은 그쪽 값으로 덮였다."""
 
     @property
     def total(self) -> int:
         return max(1, len(self.parts))
+
+    @property
+    def sending(self) -> str:
+        """지금 적용할 묶음 — 나눠 보내면 그 조각."""
+        return self.parts[self.part] if self.parts else self.send
+
+    @property
+    def raw(self) -> str:
+        """그 계획을 만든 변환의 출력 — `run` 에 대상에 그대로 둔 것을 얹었으면 얹기 전의
+        것(원천이 그때와 같은지 견준다)."""
+        return self.run.removesuffix(KEPT)
+
+
+def _pending(raw: dict[str, Any], since: Any) -> Pending:
+    """상태 파일의 대기 계획 — 모르는 칸은 버린다. 되돌리기(롤백)는 이미지만 바꾸므로 **다음
+    판이 적은 상태를 이 판이 읽을 수 있어야** 한다."""
+    known = {one.name for one in fields(Pending)}
+    body = {name: value for name, value in raw.items() if name in known}
+    return Pending(**{**body, "since": dict(since or {})})
+
+
+def run_stamp(run: str) -> str:
+    """`runs/<때>…` 의 때 — 그 실행의 원천 표 · 레시피 사본(`work/<때>.…`)을 찾는다."""
+    matched = _RUN_NAME.match(run.rsplit("/", 1)[-1])
+    return matched.group(1) if matched else ""
 
 
 @dataclass
@@ -76,12 +106,28 @@ class State:
     stopped: dict[str, Any] | None = None
     """멈춤(`retract` — 보낸 것을 걷어냄) — `{"at", "by", "why", "scope"}`. 실행 · 타이머가
     돌지 않는다. 사람이 화면에서 「다시 켜기」 하면 비운다(`retract.resume`)."""
+    auto: str = ""
+    """자동 적용이 **시작한** 계획의 묶음(`Pending.send`) — 도중에 대상이 끊겨 작업이 실패하면
+    계획은 그대로 대기한다. 다음 실행이 같은 계획을 만나면 이것을 보고 자동 적용을 잇는다
+    (`autoapply`). 사람이 그 적용을 취소하면 비운다."""
+    server: str = ""
+    """기준 출력 · 대기 계획이 **어느 대상의 것인가**(`definition.server_key`). 정의의 대상과
+    다르면 버린다(`baseline.rebase`). 이 칸이 생기기 전의 상태는 비어 있다."""
+    loaded: dict[str, str] = field(default_factory=dict)
+    """기준의 타입 → 그 타입을 **전부 보낸 때**. 그 뒤로는 바뀐 것만 보냈으므로, 이때 뒤에 다른
+    파이프라인이 같은 타입을 보냈으면 기준이 대상과 다르다(`baseline.outdated`)."""
+    landed: dict[str, dict[str, str]] = field(default_factory=dict)
+    """대상 → 타입 → 이 파이프라인이 보낸 것이 마지막으로 들어간 때. 다른 파이프라인이 제
+    기준을 믿어도 되는지 본다(`definition.Others`) — 대상을 바꿔도 남긴다."""
 
 
-#: 실행마다 생기는 이름 — `stamp()` 모양(보정 계획의 묶음은 `-resync`, 조각을 접은 기준은
-#: `-partial`, 걷어내기의 새 기준 · 묶음은 `-retract` 가 붙는다 — 그 계획의 시각 그대로).
-#: 정리는 **이 모양만** 지운다 — 시험의 임시 폴더(`tmp…`)나 사람이 둔 파일은 건드리지 않는다.
-_RUN_NAME = re.compile(r"^(\d{8}T\d{12}Z)(-resync|-partial|-retract)?$")
+#: 실행마다 생기는 이름 — `stamp()` 모양(대상에 그대로 둔 것을 얹은 기준은 `-kept`, 보정
+#: 계획의 묶음은 `-resync`, 조각을 접은 기준은 `-partial`, 걷어내기의 새 기준 · 묶음은
+#: `-retract`, 다른 파이프라인의 것이 된 타입을 뺀 기준은 `-left` 가 붙는다 — 그 계획의 시각
+#: 그대로). 정리는 **이 모양만** 지운다 — 시험의 임시 폴더(`tmp…`)나 사람이 둔 파일은
+#: 건드리지 않는다.
+LEFT = "-left"
+_RUN_NAME = re.compile(rf"^(\d{{8}}T\d{{12}}Z)(-kept)?(-resync|-partial|-retract)?({LEFT})?$")
 #: 변환에 넣은 원천 표 · 레시피 사본, 나눠 변환 · 비교 · 받기 · 대조의 바구니(`<때>.spill` ·
 #: `<때>.send.spill` · `.fetch.spill` · `.reconcile.spill` — 끝나면 지우지만 도중에 죽으면
 #: 남는다).
@@ -129,7 +175,7 @@ class Workdir:
             watermark=raw.get("watermark"),
             applied_run=raw.get("applied_run"),
             applied_at=raw.get("applied_at"),
-            pending=Pending(**pending) if pending else None,
+            pending=_pending(pending, raw.get("pending_since")) if pending else None,
             incrementals=int(raw.get("incrementals") or 0),
             history=list(raw.get("history") or []),
             held=raw.get("held") or None,
@@ -137,11 +183,19 @@ class Workdir:
                 str(k): int(v) for k, v in dict(raw.get("blank_watch") or {}).items()
             },
             stopped=raw.get("stopped") or None,
+            auto=str(raw.get("auto") or ""),
+            server=str(raw.get("server") or ""),
+            loaded=dict(raw.get("loaded") or {}),
+            landed={str(k): dict(v) for k, v in dict(raw.get("landed") or {}).items()},
         )
 
     def save_state(self, state: State) -> None:
         body = asdict(state)
         body["history"] = body["history"][-50:]
+        if body["pending"]:
+            # v0.2.25 까지는 `pending` 에 모르는 칸이 있으면 상태를 읽지 못한다 — 되돌리면
+            # 대기 계획이 있는 파이프라인이 모두 멈춘다. 그 뒤에 생긴 칸은 밖에 적는다.
+            body["pending_since"] = body["pending"].pop("since")
         self._write("state.json", body)
 
     def prune(self, keep: int) -> list[str]:
@@ -160,14 +214,10 @@ class Workdir:
         # 색인이 이어질 실행(`incremental.sqlite`)도 남긴다 — 지난 출력에 끼워 짓는다.
         held = {state.applied_run, index_run(self)}
         if state.pending:
-            held |= {state.pending.run, state.pending.send}
+            held |= {state.pending.run, state.pending.send, state.pending.raw}
         # 원천 표(work/)는 실행 시각으로 — 조각을 접은 기준(`<때>-partial`)도 그 실행의
         # 것을 쓴다.
-        stamps = {
-            matched.group(1)
-            for one in held
-            if one and (matched := _RUN_NAME.match(one.rsplit("/", 1)[-1]))
-        }
+        stamps = {when for one in held if one and (when := run_stamp(one))}
         removed: list[str] = []
         for folder, shape in _PRUNED:
             base = self.root / folder

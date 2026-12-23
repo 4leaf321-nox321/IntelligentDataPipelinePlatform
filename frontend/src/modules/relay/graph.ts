@@ -7,7 +7,7 @@
  */
 
 import type { MapEdge, MapNode, RelayMap } from '@/modules/relay/api'
-import { needsAttention } from '@/modules/relay/board'
+import { ENDED, needsAttention } from '@/modules/relay/board'
 
 /** 합친 선 하나. `parts` 는 그 길로 간 몫 — `owner` 가 없으면 특정 파이프라인의 것이 아니다. */
 export interface FlowEdge {
@@ -37,6 +37,8 @@ const STATUS_RANK: Record<string, number> = {
   stopped: 2,
   never: 1,
   draft: 1,
+  // 정상(0)보다도 아래 — 같은 길에 도는 것이 하나라도 있으면 그 선은 도는 선이다.
+  [ENDED]: -1,
 }
 
 const rank = (status: string) => STATUS_RANK[status] ?? 0
@@ -178,7 +180,8 @@ export interface MapFilter {
   type: string
 }
 
-/** 상태 필터의 '확인 필요만' — 실패 · 중단 · 지연 · 적용 대기 · 대상 불일치 등(`board.needsAttention`). */
+/** 상태 필터의 '확인 필요만' — 실패 · 중단 · 지연 · 적용 대기 · 대상 불일치 · 전송 보류 증가
+ * 등(`board.needsAttention`). */
 export const ATTENTION_FILTER = 'attention'
 
 export const NO_FILTER: MapFilter = { system: '', target: '', status: '', type: '' }
@@ -197,16 +200,25 @@ function typesSentBy(graph: RelayGraph, pipeline: string): Set<string> {
   return found
 }
 
+/** 사용을 종료한 파이프라인의 수 — 상태 필터로 고르지 않으면 지도가 숨긴다. */
+export function endedCount(graph: RelayGraph): number {
+  return nodesOfKind(graph, 'pipeline').filter((one) => one.status === ENDED).length
+}
+
 /**
  * 거르기에 남는 마디 — 걸린 파이프라인과 **그 길에 있는 것만** 남긴다.
  *
  * 원천 · API 는 그 파이프라인의 왼쪽, 대상은 오른쪽, 타입은 그 파이프라인이 보내는 것만,
- * 그 너머는 남은 대상의 것. 거르기가 없으면 null(전부).
+ * 그 너머는 남은 대상의 것. 숨길 것이 없으면 null(전부).
+ *
+ * **사용을 종료한 파이프라인은 상태에서 고를 때만 남는다** — 지도는 지금 흐르는 것을 그린다.
+ * 파이프라인을 새것으로 바꿀 때마다 옛 것이 하나씩 남아, 그대로 두면 돌지 않는 것이 지도를 채운다.
  */
 export function visibleIds(graph: RelayGraph, filter: MapFilter): Set<string> | null {
-  if (!isFiltered(filter)) return null
+  if (!isFiltered(filter) && !endedCount(graph)) return null
   const kept = pipelineRows(graph).filter(
     (row) =>
+      (row.node.status !== ENDED || filter.status === ENDED) &&
       (!filter.system || row.systems.some((one) => one.id === filter.system)) &&
       (!filter.target || row.targets.some((one) => one.id === filter.target)) &&
       (!filter.status ||

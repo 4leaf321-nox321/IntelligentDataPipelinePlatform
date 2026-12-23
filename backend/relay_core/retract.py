@@ -42,7 +42,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from relay_core import reconcile, sp
+from relay_core import baseline, reconcile, sp, unread, withheld
 from relay_core.definition import Pipeline
 from relay_core.diff import delta
 from relay_core.diff import head as diff_head
@@ -457,9 +457,12 @@ def retract(
     check(scope, action)
     submit = submit or Submitter(pipeline.target)
     state = work.load_state()
-    note = settle_pending(state, submit)
+    note = baseline.rebase(work, state, pipeline.target.server)
+    note += settle_pending(work, state, submit)
     if note:
         work.save_state(state)
+    # 다른 파이프라인의 것이 된 타입은 거두지 않는다 — 우리가 보낸 것이 아니다.
+    note += baseline.release(work, state, pipeline.others, submit)
     if state.pending is not None:
         return Outcome(
             "waiting",
@@ -530,7 +533,9 @@ def retract(
     (out / sp.pipeline.MANIFEST).write_text(
         json.dumps(head, ensure_ascii=False, indent=2), encoding="utf-8"
     )
-    for name in (sp.pipeline.ONTOLOGY, sp.pipeline.UNRESOLVED):
+    # 전송 보류의 보고 · 못 읽은 칸도 — 없으면 다시 켠 뒤의 첫 실행이 「마지막 적용보다 다
+    # 늘었다」 고 세고, 못 읽던 칸을 원천이 비운 것을 모른다.
+    for name in (sp.pipeline.ONTOLOGY, sp.pipeline.UNRESOLVED, withheld.FILE, unread.FILE):
         if (base / name).exists():
             shutil.copyfile(base / name, out / name)
 
@@ -587,11 +592,13 @@ def _plan(
         json.dumps(head, ensure_ascii=False, indent=2), encoding="utf-8"
     )
     try:
-        plan, cut = propose(
-            submit, send, pipeline.target, origin=origin_for(pipeline, send_name)
-        )
+        # 전부 되거나 전부 안 되어야 한다 — 일부만 거둔 채 「회수했다」 고 하지 않게, 거부된
+        # 행을 빼고 보내지 않는다.
+        origin = origin_for(pipeline, send_name)
+        sent = propose(submit, send, pipeline.target, origin=origin, hold=False)
     except SubmitError as failure:
         return Outcome("blocked", f"{note}회수 계획을 생성하지 못했습니다: {failure}")
+    plan = sent.plan
     if not plan.ok:
         # 계획에 오류가 있으면 상태를 바꾸지 않는다 — 멈추지도, 대기 계획으로 두지도 않는다.
         state.history.append(
@@ -606,8 +613,7 @@ def _plan(
             counts=counts,
         )
     state.pending = pending_of(
-        plan,
-        cut,
+        sent,
         work,
         run=run,
         send=send_name,
@@ -629,8 +635,8 @@ def _plan(
     }
     if by:
         event["by"] = by
-    if cut.parts:
-        event["parts"] = len(cut.parts)
+    if sent.cut.parts:
+        event["parts"] = len(sent.cut.parts)
     state.history.append(event)
     work.save_state(state)
     edges = f" · 관계 {relations:,}건 해제" if relations else ""
@@ -644,15 +650,22 @@ def _plan(
     )
 
 
-def resume(work: Workdir, applied: Callable[[str], bool | None], *, by: str = "") -> str:
+def resume(
+    work: Workdir,
+    applied: Callable[[str], bool | None],
+    *,
+    by: str = "",
+    server: str = "",
+) -> str:
     """멈춘 파이프라인을 다시 켠다 — 사람이 화면에서. 걷어내기 계획이 아직 대기 중이면:
     대상에서 적용됐으면 기준으로 올리고, 아니면 그 계획을 거둔다. `applied(job_id)` 가
     None 이면(대상에 닿지 않음) 켜지 않는다 — 적용됐는지 모른 채 계획을 거두면 대상에서 거둔
-    것을 기준이 아직 들고 있게 된다."""
+    것을 기준이 아직 들고 있게 된다. `server` 는 정의의 대상이다 — 바꿨으면 옛 대상의 계획을
+    새 대상에 묻지 않고 버린다(`baseline.rebase`)."""
     state = work.load_state()
     if not state.stopped:
         raise RetractError("파이프라인이 중지 상태가 아닙니다.")
-    note = ""
+    note = baseline.rebase(work, state, server)
     pending = state.pending
     if pending is not None and pending.origin == ORIGIN:
         known = applied(pending.job_id) if pending.job_id else False
@@ -667,7 +680,7 @@ def resume(work: Workdir, applied: Callable[[str], bool | None], *, by: str = ""
                 "적용한 후 재개하세요."
             )
         if known:
-            note = settle_pending(state, _Applied())  # type: ignore[arg-type]
+            note = settle_pending(work, state, _Applied())  # type: ignore[arg-type]
         else:
             state.history.append(
                 {

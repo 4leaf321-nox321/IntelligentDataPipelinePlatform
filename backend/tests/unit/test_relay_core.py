@@ -20,6 +20,7 @@ from relay_core.convert import convert
 from relay_core.diff import delta
 from relay_core.mirror import Mirror
 from relay_core.records import SourceRecord
+from relay_core.state import Pending, State, Workdir
 
 RECIPE: dict[str, Any] = {
     "format": "sp-table/1",
@@ -263,9 +264,8 @@ def test_같은_관계_종류를_두_절에_적어도_선이_사라지지_않는
 def test_빈_칸은_바뀐_것이_아니고_비워진_칸은_지우기로_보낸다(
     tmp_path: Path, recipe: Path
 ) -> None:
-    """SP 에서 빈 값은 「안 보냄」 이다 — 새 칸이 비어 있는 것은 바뀐 것이 아니고, 원천에서
-    값이
-    비워진 칸은 `\\null` 로 보내야 옛 값이 남지 않는다."""
+    """기준에도 이번 출력에도 값이 없는 칸(레시피에 새로 더한 칸)은 바뀐 것이 아니고, 원천에서
+    값이 비워진 칸은 `\\null` 로 보내야 옛 값이 남지 않는다."""
     applied = convert(
         Mirror([_model("M1", "갤럭시", "A"), _model("M2", "엣지", "B")]),
         recipe,
@@ -358,3 +358,36 @@ def test_적용_작업이_끝났어도_적용하지_않았으면_기준을_올�
     # 옛 대상(칸이 없는 결과)은 지금처럼 적용된 것이다.
     result.pop("applied")
     assert submit.Submitter(pipeline.target).apply("j") == result
+
+
+#: v0.2.25 가 아는 대기 계획의 칸 — 그 판은 다른 칸이 하나라도 있으면 상태를 읽지 못한다.
+PENDING_V0_2_25 = {
+    *("run", "send", "job_id", "ok", "digest", "summary", "at", "origin"),
+    *("parts", "part", "folded"),
+}
+
+
+def test_되돌린_이전_판도_대기_계획이_있는_상태를_읽는다(tmp_path: Path) -> None:
+    """롤백은 이미지만 되돌린다(`deploy.sh`) — 새 판이 적은 상태를 이전 판이 이어서 쓴다."""
+    work = Workdir(tmp_path, "t")
+    since = {"plm_model": "2026-12-23T01:00:00.000000Z"}
+    pending = Pending(
+        run="runs/a", send="sends/a", job_id="j", ok=True, digest="d", summary="", at=""
+    )
+    pending.since = since
+    work.save_state(State(applied_run="runs/0", pending=pending, server="sp.test"))
+    raw = json.loads(work.path("state.json").read_text(encoding="utf-8"))
+    assert set(raw["pending"]) == PENDING_V0_2_25
+    assert work.load_state().pending == pending  # 우리는 그대로 다시 읽는다
+
+    # 거꾸로도 — 다음 판이 더한 칸은 모르는 채로 넘긴다.
+    raw["pending"]["later"], raw["later"] = 1, {"x": 1}
+    work.write_json("state.json", raw)
+    again = work.load_state()
+    assert again.pending == pending and again.applied_run == "runs/0"
+    # 이전 판이 그 상태를 다시 적으면 새 칸은 사라진다 — 모르는 것으로 읽힌다.
+    for name in ("pending_since", "server", "loaded", "landed", "auto"):
+        raw.pop(name, None)
+    work.write_json("state.json", raw)
+    old = work.load_state()
+    assert old.server == "" and old.pending is not None and old.pending.since == {}

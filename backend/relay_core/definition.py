@@ -27,6 +27,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from relay_core.adapters.base import SourceAdapter
 from relay_core.adapters.file import FileAdapter, FileSource
@@ -76,6 +77,36 @@ class Target:
     번에 받는 크기(`job_file_max_bytes`, 기본 100MB)보다 작아야 한다."""
 
 
+def server_key(server: str) -> str:
+    """대상 주소의 **정체** — 같은 대상을 다르게 적은 것을 하나로 본다: 대소문자 · 기본 포트 ·
+    끝의 `/` · http 와 https. IP 로 적은 것과 이름으로 적은 것은 같은지 알 수 없어 다른
+    대상으로 본다."""
+    text = server.strip()
+    try:
+        found = urlsplit(text if "://" in text else f"//{text}")
+        host, port = (found.hostname or "").rstrip("."), found.port
+    except ValueError:
+        return text.rstrip("/").lower()
+    if ":" in host:
+        host = f"[{host}]"
+    if port and port != {"http": 80, "https": 443}.get(found.scheme.lower()):
+        host = f"{host}:{port}"
+    return host + found.path.rstrip("/")
+
+
+@dataclass(frozen=True)
+class Others:
+    """**같은 대상에 보내는 다른 파이프라인** — 엔진은 제 작업 폴더만 알아, 부르는 쪽이 채운다
+    (`app/modules/relay/overlap.elsewhere`). 비면 없는 것으로 본다(CLI)."""
+
+    fills: Mapping[str, str] = field(default_factory=dict)
+    """타입 → 지금 그것을 채우는 파이프라인. 이 레시피가 채우지 않는 타입만."""
+    landed: Mapping[str, tuple[str, str]] = field(default_factory=dict)
+    """타입 → (마지막으로 대상에 들어간 때, 그 파이프라인). 지금 그 타입을 채우고 있는
+    파이프라인의 것은 뺀다 — 함께 채우는 겹침을 기준에서 빼면 둘이 밤마다 전부를 다시
+    보낸다."""
+
+
 @dataclass(frozen=True)
 class Pipeline:
     slug: str
@@ -93,6 +124,9 @@ class Pipeline:
     웹 · 설정을 모르므로 부르는 쪽(작업 워커 — `app/modules/relay/jobs.py`)이 이 설치의
     이름 · 화면 주소로 채운다. 엔진이 파이프라인 이름 · 실행 번호를 더해 묶음의 `origin`
     으로 보낸다(`runner.origin_for`). 비면 싣지 않는다(CLI)."""
+    others: Others = field(default_factory=Others)
+    """같은 대상에 보내는 다른 파이프라인 — 기준 출력을 믿어도 되는지 본다
+    (`relay_core.baseline`)."""
 
 
 def _secret(spec: dict[str, Any], where: str, env: Mapping[str, str]) -> str:

@@ -14,11 +14,12 @@ import {
   reportTruncated,
 } from '@/modules/relay/api'
 import type { RelayMap } from '@/modules/relay/api'
-import { fullReconcile, sampleMap, sampleReconcile, withDraft } from '@/modules/relay/fixtures'
+import { fullReconcile, sampleMap, sampleReconcile, withDraft, withEnded } from '@/modules/relay/fixtures'
 import {
   NO_FILTER,
   buildGraph,
   edgeWeight,
+  endedCount,
   pipelineRows,
   statusOptions,
   systemRows,
@@ -115,6 +116,36 @@ describe('지도 읽기', () => {
     expect(visible.has('pipeline:plm-tasks')).toBe(false)
     // 초안은 아직 아무것도 안 보낸다 — 같은 대상의 남의 타입은 안 남는다.
     expect(visible.has('type:hub:plm_task')).toBe(false)
+  })
+
+  it('사용을 종료한 파이프라인은 상태에서 고를 때만 — 그것만 보내던 타입도 함께 숨는다', () => {
+    const graph = buildGraph(withEnded(sampleMap()))
+    expect(endedCount(graph)).toBe(1)
+    const visible = visibleIds(graph, NO_FILTER)!
+    expect(visible.has('pipeline:plm-tasks-old')).toBe(false)
+    expect(visible.has('type:hub:plm_old')).toBe(false)
+    // 나머지는 거르지 않은 것과 같다.
+    const rest = sampleMap().nodes.map((one) => one.id)
+    expect([...visible].sort()).toEqual([...rest].sort())
+    // 다른 축으로 걸러도 숨긴 채다.
+    expect(visibleIds(graph, { ...NO_FILTER, type: 'plm_task' })!.has('pipeline:plm-tasks-old')).toBe(false)
+    const ended = visibleIds(graph, { ...NO_FILTER, status: 'ended' })!
+    expect([...ended].filter((one) => one.startsWith('pipeline:'))).toEqual(['pipeline:plm-tasks-old'])
+    expect(ended.has('type:hub:plm_old')).toBe(true)
+  })
+
+  it('종료한 것과 도는 것이 같은 길을 쓰면 도는 선이다', () => {
+    const n = (id: string, kind: string) => ({ id, kind, label: id, sub: '', status: '', status_label: '', link: '', detail: {} })
+    const merged = buildGraph({
+      generated_at: '',
+      problems: [],
+      nodes: [n('e', 'endpoint'), n('p', 'pipeline')],
+      edges: [
+        { source: 'e', target: 'p', weight: 0, status: 'ended' },
+        { source: 'e', target: 'p', weight: 0, status: 'ok' },
+      ],
+    })
+    expect(merged.edges.map((one) => one.status)).toEqual(['ok'])
   })
 
   it('건수 한 줄 — 관계가 움직였을 때만 뒤에 붙는다', () => {

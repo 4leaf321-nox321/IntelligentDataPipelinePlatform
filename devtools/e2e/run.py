@@ -241,19 +241,21 @@ def main() -> int:
         stderr=subprocess.DEVNULL,
     )
     password = secrets.token_urlsafe(18)
-    # 뿌리 부서 · 관리자(seed_install), 그다음 강제 변경 없이(set_admin). 실패해도 명령 줄
-    # (비밀번호)을 찍지 않는다.
+    # 뿌리 부서 · 관리자(seed_install), 그다음 강제 변경 없이(set_admin). 비밀번호는 `=` 로
+    # 붙인다 — 무작위 값이 `-` 로 시작하면(64번에 한 번) 따로 준 값은 옵션으로 읽혀 멈춘다.
+    # 실패하면 까닭을 말하되 비밀번호는 찍지 않는다.
     for script in ("scripts/seed_install.py", "scripts/set_admin.py"):
         done = subprocess.run(
-            [sys.executable, script, "--email", ADMIN, "--password", password],
+            [sys.executable, script, "--email", ADMIN, f"--password={password}"],
             cwd=BACKEND,
             env=env,
             check=False,
             capture_output=True,
         )
         if done.returncode:
-            tail = done.stdout.decode(errors="replace").strip().splitlines()[-1:]
-            raise SystemExit(f"{script} 가 실패했습니다: {' '.join(tail)}")
+            said = (done.stderr or done.stdout).decode(errors="replace").strip()
+            tail = " ".join(said.splitlines()[-1:]).replace(password, "***")
+            raise SystemExit(f"{script} 가 실패했습니다: {tail}")
     private(WORK / "admin.json", json.dumps({"email": ADMIN, "password": password}))
 
     started: list[subprocess.Popen[bytes]] = []

@@ -126,13 +126,26 @@ export function scheduleKindOf(schedule: unknown): ScheduleKind {
   return 'manual'
 }
 
-/** 일정을 바꾼다 — 그 밖의 칸(예: 요일)은 남긴다. 수동이면 일정이 없다. */
-export function withSchedule(schedule: unknown, kind: ScheduleKind, value: string): Record<string, unknown> | undefined {
+/** 실행 시각들 — 정의에는 하나면 글, 여럿이면 목록이다. */
+export function timesOf(schedule: unknown): string[] {
+  const given = isPlain(schedule) ? schedule.daily_at : undefined
+  return (Array.isArray(given) ? given : given === undefined ? [] : [given]).map(textOf)
+}
+
+/** 일정을 바꾼다 — 그 밖의 칸(요일)은 남긴다. 수동이면 일정이 없다. 시각은 여럿일 수 있다. */
+export function withSchedule(
+  schedule: unknown,
+  kind: ScheduleKind,
+  value: string | string[],
+): Record<string, unknown> | undefined {
   const rest = isPlain(schedule) ? { ...schedule } : {}
   delete rest.daily_at
   delete rest.every_minutes
   if (kind === 'manual') return undefined
-  if (kind === 'daily') return { ...rest, daily_at: value }
+  if (kind === 'daily') {
+    return { ...rest, daily_at: Array.isArray(value) && value.length === 1 ? value[0] : value }
+  }
+  if (Array.isArray(value)) return { ...rest, every_minutes: value }
   const minutes = Number(value)
   return { ...rest, every_minutes: Number.isFinite(minutes) && value.trim() ? minutes : value }
 }
@@ -159,9 +172,9 @@ export function reconcileKindOf(reconcile: unknown): ReconcileKind {
   return 'server'
 }
 
-/** 정의의 요일(영어 세 글자 · 한 글자 한국어, 하나 또는 목록) → 영어 세 글자. */
-export function weekdaysOf(reconcile: unknown): string[] {
-  const given = isPlain(reconcile) ? reconcile.weekdays : undefined
+/** 정의의 요일(영어 세 글자 · 한 글자 한국어, 하나 또는 목록) → 영어 세 글자. 실행 · 대조 주기가 같이 쓴다. */
+export function weekdaysOf(rule: unknown): string[] {
+  const given = isPlain(rule) ? rule.weekdays : undefined
   const list = Array.isArray(given) ? given : given === undefined ? [] : [given]
   return list.map((one) => WEEKDAY_OF[String(one)] ?? String(one).toLowerCase())
 }
@@ -172,6 +185,13 @@ export function withReconcileKind(reconcile: unknown, kind: ReconcileKind): unkn
   if (kind === 'off') return false
   const time = isPlain(reconcile) && reconcile.at !== undefined ? { at: reconcile.at } : {}
   return kind === 'weekly' ? { weekdays: ['sun'], ...time } : { every_days: 7, ...time }
+}
+
+/** 실행 요일 하나를 켜고 끈다 — 하나도 고르지 않으면 칸이 없다(매일). */
+export function withScheduleDay(schedule: unknown, day: string, on: boolean): Record<string, unknown> {
+  const next = withWeekday(schedule, day, on)
+  if (weekdaysOf(next).length === 0) delete next.weekdays
+  return next
 }
 
 /** 대조 요일 하나를 켜고 끈다 — 월요일부터의 차례로 둔다. */

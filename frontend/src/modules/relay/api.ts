@@ -32,10 +32,13 @@ export type QueuedOut = Schemas['QueuedOut']
 export type AlertWebhookOut = Schemas['AlertWebhookOut']
 export type AlertWebhookTestOut = Schemas['AlertWebhookTestOut']
 export type RunIn = Schemas['RunIn']
+/** 전송 보류 — 마지막 실행이 보내지 않고 남긴 것(`relay_core/withheld.py`). */
+export type Withheld = Schemas['WithheldOut']
+export type WithheldPlace = Schemas['WithheldPlace']
 /** 실행 추이 — 실행마다 한 줄(오래된 것부터). 작업 폴더의 `trend.json` 이라 작업 기록이 지워져도 남는다. */
 export type TrendOut = Schemas['TrendOut']
 export type TrendRow = Schemas['TrendRow']
-/** 미해결 작업함 — 멈춘 실행의 참조(후보와 함께) · 값 갈림(`app/modules/relay/unresolved.py`). */
+/** 미해결 작업함 — 마지막 실행의 참조(후보와 함께) · 값 갈림(`app/modules/relay/unresolved.py`). */
 export type InboxOut = Schemas['InboxOut']
 export type InboxReference = Schemas['ReferenceOut']
 export type InboxCandidate = Schemas['CandidateOut']
@@ -43,12 +46,17 @@ export type InboxSplit = Schemas['SplitOut']
 export type SuggestOut = Schemas['SuggestOut']
 /** 비밀 — 이름 · 상태(입력됨 · 서버 설정 · 비어 있음) · 쓰는 곳. **값은 오지 않는다.** */
 export type SecretOut = Schemas['SecretOut']
+export type SecretIn = Schemas['SecretIn']
 export type SecretUse = Schemas['SecretUse']
 /** 허용 주소 — 원천 · 대상 SP 마다 서버 설정 · 화면에서 더한 것 · 사용 중인 정의의 것. */
 export type AllowedHostsOut = Schemas['AllowedHostsOut']
 export type AllowedList = Schemas['AllowedList']
 /** 후속 수신처의 표시 이름 — 대상 SP 의 토큰 이름 대신 지도 · 대상 목록에 보인다(토큰은 그대로). */
 export type ConsumerNameOut = Schemas['ConsumerNameOut']
+/** 담당자 — 파이프라인의 알림을 받을 사람. 권한이 아니다. */
+export type Owner = Schemas['OwnerOut']
+export type OwnerCandidate = Schemas['OwnerCandidate']
+export type OwnerCandidates = Schemas['OwnerCandidates']
 export type AliasEntry = Schemas['EntryIn']
 /** 값이 갈리는 칸 — 객체마다 같은 칸이 갈리면 모으는 칸(join · collect)으로 바꿀 후보. */
 export type InboxSplitField = Schemas['SplitFieldOut']
@@ -136,9 +144,13 @@ export type RunCounts = Record<string, Record<string, Record<string, number>>>
  * · nothing · auto_skipped · reconciled · retract_cancelled(걷어내기 거둠) · resumed(다시 켬). 걷어내기
  * 계획은 `planned` 에 `origin: "retract"` 와 고른 것(`scope`)을 싣는다. 자동 적용이 적용했으면 `applied` 에 `by: "auto"` 가 붙고(사람의 적용에는 없다), 타이머의
  * 실행이 기준을 못 넘어 계획이 사람을 기다리면 `auto_skipped` 가 그 까닭(`reasons`)을 싣는다.
- * 적용을 취소하면 `apply_cancelled` 가 대상 SP 에 보낸 취소의 결과(`reasons`)를 싣는다.
+ * 적용을 취소하면 `apply_cancelled` 가 대상 SP 에 보낸 취소의 결과(`reasons`)를 싣는다. 보낼 것이 없어져
+ * 실행이 대기 계획을 거두면 `discarded`, 대상 화면에서 적용한 것을 타이머가 확인하면 `applied` 뒤에
+ * `seen_applied` 다. 정의의 대상을 바꾸면 `target_changed`, 다른 파이프라인이 보내게 된 타입을 기준 출력에서
+ * 빼면 `released` 가 무엇을 했는지(`reasons`) 싣는다.
  * 대조는 `reconciled` 에 어긋남 수(`drift`)와 한 줄(`summary`)을, 대조의 보정 계획은 `planned` 에
- * `origin: "reconcile"` 을 싣는다.
+ * `origin: "reconcile"` 을 싣는다. 실행이 보내지 않은 것이 있으면 `nothing` · `blocked` · `planned` 가 그
+ * 수(`withheld`)를, 나눠 보내는 뒤 조각에서 대상이 거부한 행이 있으면 `applied` 가 `refused` 를 싣는다.
  */
 export interface HistoryEvent {
   at?: string
@@ -157,6 +169,10 @@ export interface HistoryEvent {
   /** 나눠 보내는 계획 — `part_applied` · `blocked` 는 그 조각 번호(1부터), `planned` · `applied` 는 조각 수. */
   part?: number
   parts?: number
+  /** 그 실행의 전송 보류 건수 — 없으면 0. */
+  withheld?: number
+  /** 적용하면서 뺀, 대상이 거부한 행. */
+  refused?: number
 }
 
 /** 지도의 파이프라인 마디가 싣는 것(`services.build_map`). */
@@ -181,6 +197,16 @@ export interface PipelineNodeDetail {
   last_job_at?: string | null
   /** 마지막 실행 · 적용 작업이 실패했으면 그 오류(200자까지). */
   last_error?: string
+  /** 전송 보류 건수 — 마지막 실행이 보내지 않고 남긴 것. */
+  withheld?: number
+  /** 그 가운데 마지막 적용 이후 늘어난 것 — 이것이 있으면 확인 필요다. */
+  withheld_new?: number
+  /** 실패한 실행의 자동 재시도 예정 — 없으면 null. */
+  retry?: { number: number; of: number; at: string } | null
+  /** 마지막 작업이 몇 번째 자동 재시도였나 — 0 이면 재시도가 아니다. */
+  retried?: number
+  /** 담당자의 이름 — 비면 시스템 관리자 전원이 알림을 받는다. */
+  owners?: string[]
 }
 
 /** 대조의 네 갈래 — 화면의 차례도 이것이다. */
@@ -370,6 +396,20 @@ export function driftOf(node: MapNode): { drift: number; at: string | null; prob
   }
 }
 
+/** 파이프라인 마디의 전송 보류 — 건수와, 마지막 적용 이후 늘어난 수. 파이프라인이 아니면 0. */
+export function withheldOf(node: MapNode): { count: number; grown: number } {
+  if (node.kind !== 'pipeline') return { count: 0, grown: 0 }
+  const detail = pipelineDetailOf(node)
+  return { count: detail.withheld ?? 0, grown: detail.withheld_new ?? 0 }
+}
+
+/** 전송 보류 한 줄 — 「전송 보류 40건(마지막 적용 이후 37건 증가)」. 없으면 빈 글. */
+export function withheldLine({ count, grown }: { count: number; grown: number }): string {
+  if (!count) return ''
+  const more = grown ? `(마지막 적용 이후 ${grown.toLocaleString()}건 증가)` : ''
+  return `전송 보류 ${count.toLocaleString()}건${more}`
+}
+
 export function stateOf(detail: PipelineDetail): PipelineState {
   return (detail.state ?? {}) as PipelineState
 }
@@ -442,9 +482,11 @@ export interface RecipeBody extends RecipeVersion {
  */
 export interface RecipeTrial {
   version: number
-  /** 미해결 없이 다 바뀌었나 — 거짓이면 켜도 그 실행은 멈춘다. */
+  /** 미해결 없이 다 바뀌었나 — 거짓이면 그 항목은 보내지 않는다(전송 보류). `error` 면 실행이 멈춘다. */
   clean: boolean
   problems: string[]
+  /** 켜면 **보내지 않을 것** — 변환하지 못한 값 · 값 충돌. 대상이 거부할 행은 보내 봐야 안다. */
+  withheld?: Pick<Withheld, 'count' | 'unread' | 'conflicts' | 'kept' | 'places'>
   /** 타입마다 만든 줄 수. */
   rows?: Record<string, number>
   unresolved_count?: number
@@ -528,12 +570,15 @@ export interface AutoApplyPolicy {
   max_changes: number | null
   /** 지움(사용 중지 · 선 끊기)이 있어도 적용하나. */
   allow_gone: boolean
+  /** 전송 보류가 마지막 적용 때보다 이것 넘게 늘었으면 사람에게 넘긴다. null 이면 보지 않는다. */
+  max_withheld: number | null
 }
 
 export const AUTO_APPLY_DEFAULT: AutoApplyPolicy = {
   after_manual: 3,
   max_changes: 500,
   allow_gone: false,
+  max_withheld: 100,
 }
 
 /**
@@ -550,6 +595,7 @@ export function autoApplyOf(body: unknown): AutoApplyPolicy | null {
     // null 은 「건수 제한 없음」 — 빠진 것(기본 500)과 다르다.
     max_changes: given.max_changes === undefined ? AUTO_APPLY_DEFAULT.max_changes : given.max_changes,
     allow_gone: given.allow_gone ?? AUTO_APPLY_DEFAULT.allow_gone,
+    max_withheld: given.max_withheld === undefined ? AUTO_APPLY_DEFAULT.max_withheld : given.max_withheld,
   }
 }
 
@@ -731,6 +777,12 @@ export const relayApi = {
   activateDefinition: (slug: string, version: number) =>
     api.post<DefinitionVersion>(`${definitionPath(slug, version)}/activate`),
   /**
+   * 사용 종료 — 사용 중인 버전만(아니면 409). 대신할 버전이 없어 실행 · 대조 · 푸시 수신이 멈춘다.
+   * 대상에 보낸 것은 그대로이고, 버전을 다시 사용하면 이어서 돈다. 도는 작업이 있으면 409.
+   */
+  endDefinition: (slug: string, version: number) =>
+    api.post<DefinitionVersion>(`${definitionPath(slug, version)}/end`),
+  /**
    * 초안을 버린다 — 초안만(아니면 409). 켜진 판이 없는 새 파이프라인은 초안을 다 버리면 지도에서
    * 빠지고 상세가 404 가 된다.
    */
@@ -738,14 +790,23 @@ export const relayApi = {
     api.post<DefinitionVersion>(`${definitionPath(slug, version)}/discard`),
   /** 정의(초안 · AI 가 부탁한 이름 포함)가 쓰는 비밀 — 값 없이 상태만. */
   secrets: () => api.get<SecretOut[]>('/relay/secrets'),
-  /** 넣기 · 바꾸기 — **화면의 사람만**(서버가 토큰을 거절한다). 값은 다시 보이지 않는다. */
-  putSecret: (name: string, value: string) =>
-    api.put<{ name: string; status: string }>(`/relay/secrets/${encodeURIComponent(name)}`, { value }),
+  /**
+   * 넣기 · 바꾸기 — **화면의 사람만**(서버가 토큰을 거절한다). 값은 다시 보이지 않는다. `value` 를
+   * 빼면 만료일만 고친다.
+   */
+  putSecret: (name: string, body: SecretIn) =>
+    api.put<{ name: string; status: string }>(`/relay/secrets/${encodeURIComponent(name)}`, body),
   /** AI 의 탐색 · 시험이 닿아도 되는 주소. */
   allowedHosts: () => api.get<AllowedHostsOut>('/relay/allowed-hosts'),
   /** 화면에서 더한 주소를 통째로 바꾼다 — **사람만**(토큰 거절), 재시작 없이. */
   putAllowedHosts: (source: string[], target: string[]) =>
     api.put<AllowedHostsOut>('/relay/allowed-hosts', { source, target }),
+  /** 담당자를 통째로 정한다 — 빈 목록이면 미지정(시스템 관리자 전원에게 알림). 시스템 관리자만. */
+  putOwners: (slug: string, userIds: string[]) =>
+    api.put<Owner[]>(`${slugPath(slug)}/owners`, { user_ids: userIds }),
+  /** 담당자로 고를 사람 — 이름 · 로그인 아이디로 찾는다. 많으면 앞의 것만 오고 `total` 이 전체 수다. */
+  ownerCandidates: (query: string) =>
+    api.get<OwnerCandidates>(`/relay/owner-candidates?${new URLSearchParams({ q: query })}`),
   /** 후속 수신처의 표시 이름 — 빈 이름이면 삭제(토큰 이름으로 표시). 시스템 관리자만. */
   putConsumerName: (server: string, tokenId: string, name: string) =>
     api.put<ConsumerNameOut>('/relay/consumer-names', { server, token_id: tokenId, name }),

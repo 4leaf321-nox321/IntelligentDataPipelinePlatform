@@ -16,7 +16,7 @@ import type { TrendRow } from '@/modules/relay/api'
 import { Chart } from '@/shared/charts'
 import { ErrorNotice } from '@/shared/components/ErrorNotice'
 import { useResource } from '@/shared/hooks/useResource'
-import { shownDateTime } from '@/shared/lib/datetime'
+import { shownDateTime, toDatetimeLocal } from '@/shared/lib/datetime'
 
 /** 실행의 결과 — 실행 이력의 말과 같다. */
 const STATUS_LABEL: Record<string, string> = {
@@ -27,10 +27,13 @@ const STATUS_LABEL: Record<string, string> = {
   failed: '실패',
 }
 
+/** 「11-07 01:00」 — 화면의 날짜 글(`shownDateTime`)은 「2026. 11. 7. 오전 …」 이라 잘라 쓸 수 없다. */
+const minuteOf = (at: string) => toDatetimeLocal(at)?.slice(5, 16).replace('T', ' ') ?? at
+
 /** 가로축의 이름 — 「11-07 01:00」. 같은 분에 두 번 돌면 이름이 겹치므로 차례를 붙인다. */
-function axisLabel(at: string, index: number, all: TrendRow[]): string {
-  const shown = shownDateTime(at).slice(5, 16)
-  const twin = all.some((other, at2) => at2 !== index && shownDateTime(other.at).slice(5, 16) === shown)
+export function axisLabel(at: string, index: number, all: Pick<TrendRow, 'at'>[]): string {
+  const shown = minuteOf(at)
+  const twin = all.some((other, at2) => at2 !== index && minuteOf(other.at) === shown)
   return twin ? `${shown} #${index + 1}` : shown
 }
 
@@ -42,6 +45,8 @@ function point(row: TrendRow, index: number, all: TrendRow[]): Record<string, un
     created: row.plan?.created ?? 0,
     changed: row.plan?.changed ?? 0,
     gone: row.plan?.gone ?? 0,
+    // 비교까지 가지 않은 실행은 보류한 것이 없는 게 아니라 모르는 것이다 — 점을 비운다.
+    withheld: row.withheld ?? (row.plan ? 0 : null),
     seconds: row.seconds,
     peak: row.peak_mb ?? null,
     convert: row.memory?.['변환'] ?? null,
@@ -77,6 +82,7 @@ export function memoryLine(row: TrendRow | undefined): string {
 function LastRun({ row }: { row: TrendRow | undefined }) {
   const lines = [
     ['방식', modeLine(row)],
+    ['전송 보류', row?.withheld ? `${row.withheld.toLocaleString()}건` : ''],
     ['단계별 최고 메모리', memoryLine(row)],
     ['단계별 소요 시간', secondsLine(row)],
   ].filter(([, text]) => text)
@@ -165,6 +171,18 @@ export default function PipelineTrend({ slug }: { slug: string }) {
             title="실행별 계획의 생성 · 변경 · 삭제 건수"
           />
         </Figure>
+        {rows.some((one) => one.withheld) && (
+          <Figure caption="전송 보류 건수">
+            <Chart
+              kind="line"
+              data={data}
+              x="at"
+              series={[{ key: 'withheld', label: '전송 보류' }]}
+              height={200}
+              title="실행별 전송 보류 건수"
+            />
+          </Figure>
+        )}
         <Figure caption="소요 시간(초)">
           <Chart
             kind="line"

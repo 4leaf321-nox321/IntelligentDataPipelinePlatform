@@ -9,6 +9,10 @@ apply=false → 작업 결과 · 지문을 `preview.json` 에). 그 계획은 �
 **적용은 묶음을 다시 보내지 않고 그 계획을 적용한다**(`POST /api/jobs/{id}/apply`) — 같은 파일
 · 같은 지문으로 SP 가 다시 돌리고, 계획의 `applied_by` 가 채워져 검토함에서 내려간다. 사람이 SP
 화면에서 누르든 relay 가 누르든 같은 길이다.
+
+SP 의 묶음은 **전부 아니면 무**다 — 오류인 행이 하나라도 있으면 아무것도 넣지 않는다. 그 행이
+무엇인지는 답에 다 있어 계획에 싣는다(`Plan.refused`) — 그 행만 빼고 다시 묻는 것은
+`relay_core.refused` 다.
 """
 
 from __future__ import annotations
@@ -20,6 +24,7 @@ from typing import Any
 
 from relay_core import bundle, sp
 from relay_core.definition import Target
+from relay_core.refused import Refused, refused_in, unfit
 
 
 class SubmitError(RuntimeError):
@@ -44,6 +49,9 @@ class Plan:
     summary: str
     link: str
     digest: str
+    refused: tuple[Refused, ...] = ()
+    """오류가 **행에만** 있으면 그 행들 — 빼고 다시 물으면(`refused.ask`) 나머지로 계획이
+    선다. 비었는데 `ok` 가 거짓이면 행을 빼서 될 일이 아니다."""
 
 
 def digest_of(run: Path) -> str:
@@ -114,6 +122,21 @@ def errors_of(result: Mapping[str, Any]) -> list[str]:
     return list(dict.fromkeys(out))
 
 
+def _remembered(
+    known: Callable[[str, list[str]], set[str]],
+) -> Callable[[str, list[str]], set[str]]:
+    """같은 물음을 한 번만 — 이름이 빈 행을 먼저 가르고(`unfit`) 틀의 검사가 또 묻는다."""
+    answers: dict[tuple[str, tuple[str, ...]], set[str]] = {}
+
+    def ask(type_slug: str, keys: list[str]) -> set[str]:
+        at = (type_slug, tuple(keys))
+        if at not in answers:
+            answers[at] = known(type_slug, keys)
+        return answers[at]
+
+    return ask
+
+
 class Submitter:
     def __init__(self, target: Target) -> None:
         self.target = target
@@ -123,23 +146,29 @@ class Submitter:
         (SP ADR 0087). **지문에는 안 넣는다** — 실행마다 번호가 달라, 넣으면 같은 계획을 또
         올리지 않는 비교(`digest`)가 늘 「다르다」 가 된다. 옛 SP 는 모르는 칸이라 무시한다."""
         loaded = sp.pipeline.load(run)
-        # 이름(label)이 빈 행은 대상에 **이미 있는** 객체를 고치는 행이면 된다 — 틀의 미리
-        # 보기와 같이 대상에 묻는다(`known_on`, 도구 v0.4.107). 안 물으면 늘 오류로 막힌다.
-        known = sp.pipeline.known_on(self.target.server, self.target.token)
-        errors = list(sp.pipeline.validate(loaded, known=known).errors)
-        if graves_only(loaded):
-            errors = [one for one in errors if not one.startswith(EMPTY)]
-        if errors:
-            raise SubmitError(
-                "번들 검증에 실패했습니다. 다음 오류를 수정하세요:\n"
-                + "\n".join(f"오류: {one}" for one in errors)
-            )
         body = sp.pipeline.payload(loaded)
         digest = str(sp.pipeline.digest(body))
-        sent = {**body, "apply": False}
-        if origin:
-            sent["origin"] = dict(origin)
+        # 이름(label)이 빈 행은 대상에 **이미 있는** 객체를 고치는 행이면 된다 — 틀의 미리
+        # 보기와 같이 대상에 묻는다(`known_on`, 도구 v0.4.107). 안 물으면 늘 오류로 막힌다.
+        known = _remembered(sp.pipeline.known_on(self.target.server, self.target.token))
         try:
+            wrong = unfit(loaded, known)
+            if wrong:
+                shown = " / ".join(f"{one.text}: {one.message}" for one in wrong[:5])
+                return Plan("", False, shown, "", digest, wrong)
+            # 미해결은 막지 않는다 — 그 칸은 줄에서 뺐고(「안 보냄」) 전송 보류로 센다.
+            checked = sp.pipeline.validate(loaded, allow_unresolved=True, known=known)
+            errors = list(checked.errors)
+            if graves_only(loaded):
+                errors = [one for one in errors if not one.startswith(EMPTY)]
+            if errors:
+                raise SubmitError(
+                    "번들 검증에 실패했습니다. 다음 오류를 수정하세요:\n"
+                    + "\n".join(f"오류: {one}" for one in errors)
+                )
+            sent = {**body, "apply": False}
+            if origin:
+                sent["origin"] = dict(origin)
             result = sp.pipeline._post_bundle(self.target.server, self.target.token, sent)
         except sp.pipeline.Stop as stop:
             raise SubmitError(str(stop)) from None
@@ -154,12 +183,14 @@ class Submitter:
             },
         )
         job_id = str(result.get("job_id") or "")
+        ok = bool(result.get("ok"))
         return Plan(
             job_id=job_id,
-            ok=bool(result.get("ok")),
+            ok=ok,
             summary=str(sp.pipeline.summarize(result)),
             link=str(sp.pipeline.jobs_link(self.target.server, job_id)),
             digest=digest,
+            refused=() if ok else refused_in(loaded, result),
         )
 
     def applied(self, job_id: str) -> bool | None:

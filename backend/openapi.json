@@ -3774,6 +3774,28 @@
         }
       }
     },
+    "/api/relay/health": {
+      "get": {
+        "tags": [
+          "relay"
+        ],
+        "summary": "Relay Health",
+        "description": "중계가 돌고 있나 — 실행 주기 타이머 · 작업 워커가 멈췄으면 503. **로그인 없이** 읽는다:\n둘 다 멈췄으면 안에서는 알릴 수 없어 사내 모니터링이 여기를 본다(`pulse.py`). 웹 서버만\n보는 `/api/health` 는 그때도 정상이다.",
+        "operationId": "relay_health_api_relay_health_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RelayHealth"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/relay/map": {
       "get": {
         "tags": [
@@ -3933,6 +3955,7 @@
           "relay"
         ],
         "summary": "Pipeline Detail",
+        "description": "파이프라인 상세. **전송 보류의 예시 값은 관리자만** — 레시피가 변환하지 못한 원천의\n날것이다(`/trace` · `/sample` 과 같은 선).",
         "operationId": "pipeline_detail_api_relay_pipelines__slug__get",
         "parameters": [
           {
@@ -3952,6 +3975,110 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/PipelineDetail"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/relay/pipelines/{slug}/owners": {
+      "put": {
+        "tags": [
+          "relay"
+        ],
+        "summary": "Pipeline Owners Put",
+        "description": "담당자를 정한다 — 이 파이프라인의 알림을 받을 사람(`owners.py`). 권한은 바뀌지 않는다.\n화면의 사람이나, 대화에서 승인받은 토큰(`approval.py`).",
+        "operationId": "pipeline_owners_put_api_relay_pipelines__slug__owners_put",
+        "parameters": [
+          {
+            "name": "slug",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Slug"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OwnersIn"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/OwnerOut"
+                  },
+                  "title": "Response Pipeline Owners Put Api Relay Pipelines  Slug  Owners Put"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/relay/owner-candidates": {
+      "get": {
+        "tags": [
+          "relay"
+        ],
+        "summary": "Owner Candidates",
+        "description": "담당자로 고를 사람 — 로그인 아이디가 나오므로 시스템 관리자만.",
+        "operationId": "owner_candidates_api_relay_owner_candidates_get",
+        "parameters": [
+          {
+            "name": "q",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 100,
+              "description": "이름 또는 로그인 아이디의 일부",
+              "default": "",
+              "title": "Q"
+            },
+            "description": "이름 또는 로그인 아이디의 일부"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OwnerCandidates"
                 }
               }
             }
@@ -4430,7 +4557,7 @@
           "relay"
         ],
         "summary": "Pipeline Unresolved",
-        "description": "미해결로 멈춘 실행의 미해결 — 참조마다 대상의 후보, 값 갈림. **원천 표기가 그대로**\n나오므로 시스템 관리자만. 대상에는 읽기만 한다.",
+        "description": "마지막 실행의 미해결 — 참조마다 대상의 후보, 값 갈림. **원천 표기가 그대로**\n나오므로 시스템 관리자만. 대상에는 읽기만 한다.",
         "operationId": "pipeline_unresolved_api_relay_pipelines__slug__unresolved_get",
         "parameters": [
           {
@@ -5887,6 +6014,75 @@
         "summary": "Definition Activate",
         "description": "사용한다 — 화면의 사람이나, 대화에서 승인받은 토큰(`approval.py`). 다음 실행부터 이\n버전이 돈다.",
         "operationId": "definition_activate_api_relay_pipelines__slug__definitions__version__activate_post",
+        "parameters": [
+          {
+            "name": "slug",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Slug"
+            }
+          },
+          {
+            "name": "version",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Version"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ApproveIn"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DefinitionOut"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/relay/pipelines/{slug}/definitions/{version}/end": {
+      "post": {
+        "tags": [
+          "relay"
+        ],
+        "summary": "Definition End",
+        "description": "사용을 종료한다 — 화면의 사람이나, 대화에서 승인받은 토큰(`approval.py`). 대신할 버전\n없이 물리므로 그 파이프라인은 실행 · 대조 · 푸시 수신을 멈춘다. 보낸 것과 작업 폴더는\n그대로다.",
+        "operationId": "definition_end_api_relay_pipelines__slug__definitions__version__end_post",
         "parameters": [
           {
             "name": "slug",
@@ -8777,6 +8973,16 @@
             "title": "Reason",
             "default": ""
           },
+          "drift": {
+            "type": "boolean",
+            "title": "Drift",
+            "default": false
+          },
+          "withheld_new": {
+            "type": "integer",
+            "title": "Withheld New",
+            "default": 0
+          },
           "link": {
             "type": "string",
             "title": "Link",
@@ -8852,6 +9058,111 @@
           "status_label"
         ],
         "title": "OverviewTarget"
+      },
+      "OwnerCandidate": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Id"
+          },
+          "name": {
+            "type": "string",
+            "title": "Name"
+          },
+          "login": {
+            "type": "string",
+            "title": "Login"
+          },
+          "active": {
+            "type": "boolean",
+            "title": "Active",
+            "default": true
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "name",
+          "login"
+        ],
+        "title": "OwnerCandidate"
+      },
+      "OwnerCandidates": {
+        "properties": {
+          "people": {
+            "items": {
+              "$ref": "#/components/schemas/OwnerCandidate"
+            },
+            "type": "array",
+            "title": "People"
+          },
+          "total": {
+            "type": "integer",
+            "title": "Total"
+          }
+        },
+        "type": "object",
+        "required": [
+          "people",
+          "total"
+        ],
+        "title": "OwnerCandidates"
+      },
+      "OwnerOut": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Id"
+          },
+          "name": {
+            "type": "string",
+            "title": "Name"
+          },
+          "department": {
+            "type": "string",
+            "title": "Department",
+            "default": ""
+          },
+          "active": {
+            "type": "boolean",
+            "title": "Active",
+            "default": true
+          },
+          "admin": {
+            "type": "boolean",
+            "title": "Admin",
+            "default": false
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "name"
+        ],
+        "title": "OwnerOut",
+        "description": "담당자(`owners.py`) — 이 파이프라인의 알림을 받는 사람."
+      },
+      "OwnersIn": {
+        "properties": {
+          "user_ids": {
+            "items": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "type": "array",
+            "maxItems": 100,
+            "title": "User Ids"
+          },
+          "approval": {
+            "type": "string",
+            "title": "Approval",
+            "default": ""
+          }
+        },
+        "type": "object",
+        "title": "OwnersIn"
       },
       "Page_AccessLogOut_": {
         "properties": {
@@ -9236,10 +9547,49 @@
             "title": "Definition Label",
             "default": "파일"
           },
+          "retry": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RetryOut"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "draft": {
             "type": "boolean",
             "title": "Draft",
             "default": false
+          },
+          "ended": {
+            "type": "boolean",
+            "title": "Ended",
+            "default": false
+          },
+          "owners": {
+            "items": {
+              "$ref": "#/components/schemas/OwnerOut"
+            },
+            "type": "array",
+            "title": "Owners"
+          },
+          "overlaps": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Overlaps"
+          },
+          "withheld": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/WithheldOut"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "reconcile": {
             "anyOf": [
@@ -9831,6 +10181,55 @@
         ],
         "title": "RejectRequest"
       },
+      "RelayHealth": {
+        "properties": {
+          "status": {
+            "type": "string",
+            "title": "Status"
+          },
+          "stopped": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Stopped",
+            "default": []
+          },
+          "timer_checked_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Timer Checked At"
+          },
+          "worker_seen_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Worker Seen At"
+          },
+          "workers": {
+            "type": "integer",
+            "title": "Workers",
+            "default": 0
+          }
+        },
+        "type": "object",
+        "required": [
+          "status"
+        ],
+        "title": "RelayHealth",
+        "description": "중계가 돌고 있나 — 사내 모니터링이 로그인 없이 읽는다(`pulse.health`)."
+      },
       "RelayJob": {
         "properties": {
           "id": {
@@ -9875,6 +10274,16 @@
               }
             ],
             "title": "Error"
+          },
+          "retry": {
+            "type": "integer",
+            "title": "Retry",
+            "default": 0
+          },
+          "follow": {
+            "type": "integer",
+            "title": "Follow",
+            "default": 0
           }
         },
         "type": "object",
@@ -10240,6 +10649,30 @@
         "type": "object",
         "title": "RetractIn"
       },
+      "RetryOut": {
+        "properties": {
+          "number": {
+            "type": "integer",
+            "title": "Number"
+          },
+          "of": {
+            "type": "integer",
+            "title": "Of"
+          },
+          "at": {
+            "type": "string",
+            "title": "At"
+          }
+        },
+        "type": "object",
+        "required": [
+          "number",
+          "of",
+          "at"
+        ],
+        "title": "RetryOut",
+        "description": "실패한 타이머 실행의 자동 재시도(`RELAY_RETRY_MINUTES`)."
+      },
       "RunIn": {
         "properties": {
           "human_edits": {
@@ -10451,16 +10884,32 @@
       "SecretIn": {
         "properties": {
           "value": {
-            "type": "string",
-            "maxLength": 8192,
-            "minLength": 1,
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 8192,
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ],
             "title": "Value"
+          },
+          "expires_on": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expires On"
           }
         },
         "type": "object",
-        "required": [
-          "value"
-        ],
         "title": "SecretIn"
       },
       "SecretOut": {
@@ -10512,6 +10961,60 @@
             "type": "boolean",
             "title": "Forbidden",
             "default": false
+          },
+          "kind": {
+            "type": "string",
+            "title": "Kind",
+            "default": "value"
+          },
+          "expires_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expires At"
+          },
+          "expires_basis": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expires Basis"
+          },
+          "expires_stage": {
+            "type": "string",
+            "title": "Expires Stage",
+            "default": ""
+          },
+          "days_left": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Days Left"
+          },
+          "expires_on": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expires On"
           }
         },
         "type": "object",
@@ -11070,6 +11573,11 @@
           "value": {
             "title": "Value"
           },
+          "kept": {
+            "type": "string",
+            "title": "Kept",
+            "default": ""
+          },
           "seen": {
             "items": {
               "$ref": "#/components/schemas/TraceSeen"
@@ -11430,6 +11938,17 @@
             "title": "Held",
             "default": false
           },
+          "withheld": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Withheld"
+          },
           "stage": {
             "anyOf": [
               {
@@ -11737,6 +12256,202 @@
           "type"
         ],
         "title": "ValidationError"
+      },
+      "WithheldExample": {
+        "properties": {
+          "text": {
+            "type": "string",
+            "title": "Text"
+          },
+          "rows": {
+            "type": "integer",
+            "title": "Rows"
+          }
+        },
+        "type": "object",
+        "required": [
+          "text",
+          "rows"
+        ],
+        "title": "WithheldExample"
+      },
+      "WithheldOut": {
+        "properties": {
+          "at": {
+            "type": "string",
+            "title": "At",
+            "default": ""
+          },
+          "run": {
+            "type": "string",
+            "title": "Run",
+            "default": ""
+          },
+          "count": {
+            "type": "integer",
+            "title": "Count"
+          },
+          "before": {
+            "type": "integer",
+            "title": "Before",
+            "default": 0
+          },
+          "unread": {
+            "type": "integer",
+            "title": "Unread",
+            "default": 0
+          },
+          "conflicts": {
+            "type": "integer",
+            "title": "Conflicts",
+            "default": 0
+          },
+          "refused": {
+            "type": "integer",
+            "title": "Refused",
+            "default": 0
+          },
+          "kept": {
+            "type": "integer",
+            "title": "Kept",
+            "default": 0
+          },
+          "awaiting": {
+            "type": "integer",
+            "title": "Awaiting",
+            "default": 0
+          },
+          "follows": {
+            "type": "boolean",
+            "title": "Follows",
+            "default": false
+          },
+          "places": {
+            "items": {
+              "$ref": "#/components/schemas/WithheldPlace"
+            },
+            "type": "array",
+            "title": "Places"
+          },
+          "refusals": {
+            "items": {
+              "$ref": "#/components/schemas/WithheldRefusal"
+            },
+            "type": "array",
+            "title": "Refusals"
+          },
+          "examples_hidden": {
+            "type": "boolean",
+            "title": "Examples Hidden",
+            "default": false
+          }
+        },
+        "type": "object",
+        "required": [
+          "count"
+        ],
+        "title": "WithheldOut",
+        "description": "전송 보류(`relay_core.withheld`) — 마지막으로 비교까지 간 실행이 보내지 않고 남긴 것."
+      },
+      "WithheldPlace": {
+        "properties": {
+          "owner": {
+            "type": "string",
+            "title": "Owner"
+          },
+          "name": {
+            "type": "string",
+            "title": "Name"
+          },
+          "why": {
+            "type": "string",
+            "title": "Why"
+          },
+          "rows": {
+            "type": "integer",
+            "title": "Rows"
+          },
+          "kinds": {
+            "type": "integer",
+            "title": "Kinds",
+            "default": 0
+          },
+          "more": {
+            "type": "boolean",
+            "title": "More",
+            "default": false
+          },
+          "kept": {
+            "type": "integer",
+            "title": "Kept",
+            "default": 0
+          },
+          "examples": {
+            "items": {
+              "$ref": "#/components/schemas/WithheldExample"
+            },
+            "type": "array",
+            "title": "Examples"
+          }
+        },
+        "type": "object",
+        "required": [
+          "owner",
+          "name",
+          "why",
+          "rows"
+        ],
+        "title": "WithheldPlace",
+        "description": "변환하지 못한 값 · 값 충돌 — 자리(타입의 속성 · 관계의 끝)와 사유마다 한 줄."
+      },
+      "WithheldRefusal": {
+        "properties": {
+          "owner": {
+            "type": "string",
+            "title": "Owner"
+          },
+          "gone": {
+            "type": "boolean",
+            "title": "Gone",
+            "default": false
+          },
+          "rows": {
+            "type": "integer",
+            "title": "Rows"
+          },
+          "examples": {
+            "items": {
+              "$ref": "#/components/schemas/WithheldRow"
+            },
+            "type": "array",
+            "title": "Examples"
+          }
+        },
+        "type": "object",
+        "required": [
+          "owner",
+          "rows"
+        ],
+        "title": "WithheldRefusal",
+        "description": "대상이 거부한 행 — 타입(관계 종류)마다 한 줄."
+      },
+      "WithheldRow": {
+        "properties": {
+          "key": {
+            "type": "string",
+            "title": "Key"
+          },
+          "why": {
+            "type": "string",
+            "title": "Why"
+          }
+        },
+        "type": "object",
+        "required": [
+          "key",
+          "why"
+        ],
+        "title": "WithheldRow"
       },
       "WorkerOut": {
         "properties": {

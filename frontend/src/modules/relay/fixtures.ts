@@ -152,6 +152,39 @@ export function withDraft(map: RelayMap): RelayMap {
 }
 
 /**
+ * 위 지도에 사용을 종료한 파이프라인 하나를 더한다 — `plm-tasks` 로 바꾸기 전의 것. 같은 API 에서 받아
+ * 같은 대상의 같은 타입(plm_task)과 이제 아무도 안 보내는 타입(plm_old)으로 보냈다. 마지막 대조의
+ * 불일치가 남아 있다.
+ */
+export function withEnded(map: RelayMap): RelayMap {
+  return {
+    ...map,
+    nodes: [
+      ...map.nodes,
+      node({
+        id: 'pipeline:plm-tasks-old',
+        kind: 'pipeline',
+        label: 'plm-tasks-old',
+        sub: 'source plm · rest',
+        status: 'ended',
+        status_label: '사용 종료',
+        link: '/relay/pipelines/plm-tasks-old',
+        detail: { drift: 2, reconciled_at: '2026-11-01T03:00:00+00:00' },
+      }),
+      node({ id: 'type:hub:plm_old', kind: 'type', label: 'plm_old', sub: '자주검증 Datahub' }),
+    ],
+    edges: [
+      // 서버는 slug 의 가나다 차례로 낸다 — 종료한 것의 선이 먼저 와도 도는 선으로 보여야 한다.
+      edge('endpoint:tasks', 'pipeline:plm-tasks-old', 0, 'ended'),
+      edge('pipeline:plm-tasks-old', 'target:hub', 0, 'ended'),
+      edge('target:hub', 'type:hub:plm_task', 0),
+      edge('target:hub', 'type:hub:plm_old', 0),
+      ...map.edges,
+    ],
+  }
+}
+
+/**
  * 대조 보고서 — 상세가 싣는 꼴(갈래마다 본보기 20개까지 · `counts` 가 참 건수). `plm_task` 는 빠짐이
  * 본보기보다 많고(25건 중 20건), `plm_project` 는 이 원천이 관리하지 않아 대상에만 있는 것이 보정
  * 계획에서 빠진다. 식별자는 지어낸 것이다.

@@ -282,6 +282,20 @@ class Settings(BaseSettings):
     시스템 관리자에게 알린다(`relay.alerts.watch_late`, 일정 타이머가 5분마다 본다). 작업
     워커가 멈추거나 실행이 걸려 있으면 실패도 멈춤도 아니라서 **아무 알림도 가지 않던** 자리다.
     첫 적재처럼 오래 걸리는 실행보다 넉넉히 둔다. 0 이면 끔."""
+    relay_retry_minutes: str = "10,30,60"
+    """**자동 재시도** — 타이머가 넣은 실행 · 대조가 실패하면 이만큼(분) 기다려 다시 넣는다.
+    쉼표로 재시도마다 하나씩, 앞의 것이 끝난 때부터 센다(`relay/services.next_retry`). 실행
+    주기의 다음 차례가 먼저면 하지 않는다. 모두 실패하면 그때 「실행 실패」 를 알린다. 사람 ·
+    MCP 가 시킨 작업, 중단(사람이 볼 일), 취소는 해당하지 않는다. 빈 값이면 미사용."""
+    relay_follow_max: int = 3
+    """**후속 실행** — 대상에 없는 객체를 가리켜 보내지 못한 것이 있는 파이프라인을, 같은
+    대상의 다른 파이프라인이 계획을 적용한 뒤 타이머가 한 번 더 돌린다
+    (`relay/services.follow_turn`). 그 객체가 방금 들어갔을 수 있다 — 안 그러면 다음
+    차례(보통 내일)까지 기다린다. 실행 주기에 따른 실행 하나마다 이만큼까지. 0 이면 미사용."""
+    relay_expiry_days: str = "14,3"
+    """**인증 정보 만료 알림** — 토큰 · 비밀번호 · 인증서의 만료가 이만큼(일) 남았을 때와
+    만료된 때 시스템 관리자에게 알린다(`relay/expiry.py`). 쉼표로 여럿. 새 토큰을 받는 데
+    걸리는 날보다 넉넉히 둔다. 빈 값이면 미사용."""
     relay_job_process: bool = True
     """**중계 작업(실행 · 적용 · 대조 · 회수)을 작업마다 새 프로세스에서**
     돌린다(`relay_core.isolate`). 끝나면 프로세스째 끝나 메모리를 운영체제에 돌려준다. 끄면
@@ -312,6 +326,17 @@ class Settings(BaseSettings):
     `sends/`(보낸 묶음) · `work/`(변환 중간 표)의 최근 이만큼과, 상태가 가리키는 것(기준 출력 ·
     대기 계획)만 남기고 나머지는 작업이 끝날 때 지운다(`Workdir.prune`). 실행마다 하나씩
     늘어 안 지우면 디스크가 찬다. 0 이면 안 지운다."""
+
+    @property
+    def relay_retry_delays(self) -> tuple[int, ...]:
+        """`RELAY_RETRY_MINUTES` — 재시도마다 기다릴 분. 빈 것이면 자동 재시도를 쓰지
+        않는다."""
+        return tuple(int(one) for one in self.relay_retry_minutes.split(",") if one.strip())
+
+    @property
+    def relay_expiry_notice(self) -> tuple[int, ...]:
+        """`RELAY_EXPIRY_DAYS` — 만료 며칠 전에 알리나. 빈 것이면 알리지 않는다."""
+        return tuple(int(one) for one in self.relay_expiry_days.split(",") if one.strip())
 
     @property
     def relay_cert_path(self) -> Path:
@@ -462,6 +487,25 @@ class Settings(BaseSettings):
             raise ValueError("RELAY_KEEP_RUNS는 0 이상이어야 합니다(0은 삭제하지 않음).")
         if self.relay_late_minutes < 0:
             raise ValueError("RELAY_LATE_MINUTES는 0 이상이어야 합니다(0은 미사용).")
+        retries = [one.strip() for one in self.relay_retry_minutes.split(",") if one.strip()]
+        if len(retries) > 10 or not all(
+            one.isdecimal() and 5 <= int(one) <= 720 for one in retries
+        ):
+            # 타이머가 5분마다 돌아 그보다 짧게는 할 수 없다.
+            raise ValueError(
+                "RELAY_RETRY_MINUTES는 5 이상 720 이하의 정수를 쉼표로 10개까지 적거나 빈 "
+                f"값이어야 합니다(예: 10,30,60): {self.relay_retry_minutes!r}"
+            )
+        if not 0 <= self.relay_follow_max <= 10:
+            raise ValueError("RELAY_FOLLOW_MAX는 0 이상 10 이하여야 합니다(0은 미사용).")
+        notice = [one.strip() for one in self.relay_expiry_days.split(",") if one.strip()]
+        if len(notice) > 5 or not all(
+            one.isdecimal() and 1 <= int(one) <= 365 for one in notice
+        ):
+            raise ValueError(
+                "RELAY_EXPIRY_DAYS는 1 이상 365 이하의 정수를 쉼표로 5개까지 적거나 빈 "
+                f"값이어야 합니다(예: 14,3): {self.relay_expiry_days!r}"
+            )
         if self.relay_job_memory_mb < 0:
             raise ValueError("RELAY_JOB_MEMORY_MB는 0 이상이어야 합니다(0은 미사용).")
         if self.relay_target_fresh_seconds < 0:

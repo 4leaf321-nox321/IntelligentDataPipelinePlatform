@@ -13,7 +13,7 @@ import pytest
 
 from app.modules.jobs.services import Cancelled, Lost
 from app.modules.relay import jobs as relay_jobs
-from relay_core import sp
+from relay_core import autoapply, sp
 from relay_core.definition import Target
 from relay_core.state import Pending, Workdir
 from relay_core.submit import Submitter
@@ -80,10 +80,15 @@ def test_적용을_기다리다_취소되면_대상에도_취소를_보내고_�
 ) -> None:
     asked = _sp(monkeypatch, {"applied_by": "c1"}, (200, {"status": "running"}))
     work = _waiting(tmp_path)
+    state = work.load_state()
+    state.auto = "sends/1"  # 자동 적용이 시작한 계획이다
+    work.save_state(state)
     pipeline = _pipeline(tmp_path, [])
 
     with pytest.raises(Cancelled), relay_jobs._cancels_target(pipeline, work):
         raise Cancelled()
+    # 사람이 멈췄다 — 다음 실행이 그 적용을 잇지 않는다.
+    assert not autoapply.unfinished(work.load_state())
     assert asked[-1] == "POST /api/jobs/c1/cancel"
     last = work.load_state().history[-1]
     assert last["event"] == "apply_cancelled" and last["target"] == "requested"

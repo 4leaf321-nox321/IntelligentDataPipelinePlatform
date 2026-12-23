@@ -23,11 +23,12 @@ import fcntl
 import json
 import os
 import re
+import unicodedata
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from fastapi import Request
 from sqlalchemy import select
@@ -40,6 +41,10 @@ from app.modules.relay.models import RelayDefinition
 from app.shared import audit
 from app.shared.errors import AppError, Forbidden, code
 from relay_core.definition import ENV_KEYS
+from relay_core.describe import Described
+
+if TYPE_CHECKING:
+    from app.modules.relay.expiry import Fact
 
 #: 비밀 이름 — 환경 변수 꼴(대문자 · 숫자 · `_`).
 NAME = re.compile(r"^[A-Z][A-Z0-9_]{0,63}$")
@@ -47,6 +52,8 @@ NAME = re.compile(r"^[A-Z][A-Z0-9_]{0,63}$")
 VALUE_MAX = 8192
 
 SOURCE, TARGET, CERT, PUSH = "원천 인증", "대상 토큰", "인증서 키 암호", "보내는 쪽 비밀"
+#: 사용 중인 정의가 쓴다(`uses` 의 `state`) — 만료를 알리는 것은 이것뿐이다(`expiry.py`).
+IN_USE = "사용 중"
 
 
 def path() -> Path:
@@ -114,7 +121,18 @@ def _walk(body: Any, trail: list[str]) -> Iterator[tuple[list[str], str]]:
             yield from _walk(one, trail)
 
 
-def uses(db: Session) -> dict[str, list[dict[str, str]]]:
+def entered_expiry() -> dict[str, str]:
+    """사람이 적은 만료일(`YYYY-MM-DD`) — 이름마다."""
+    return {
+        name: str(one["expires_on"])
+        for name, one in _read(_meta_path()).items()
+        if isinstance(one, dict) and one.get("expires_on")
+    }
+
+
+def uses(
+    db: Session, catalog: list[Described] | None = None
+) -> dict[str, list[dict[str, str]]]:
     """비밀 이름 → 쓰는 곳(파이프라인 · 역할 · 판). 정의 파일 · 사용 중인 판 · 초안 모두."""
     from app.modules.relay import services
 
@@ -127,8 +145,9 @@ def uses(db: Session) -> dict[str, list[dict[str, str]]]:
             if entry not in found.setdefault(name, []):
                 found[name].append(entry)
 
-    for one in services.catalog(db):
-        add(one.slug, one.body, "초안" if one.draft else "사용 중")
+    for one in services.catalog(db) if catalog is None else catalog:
+        state = "사용 종료" if one.ended else "초안" if one.draft else IN_USE
+        add(one.slug, one.body, state)
     for row in db.scalars(select(RelayDefinition).where(RelayDefinition.status == "draft")):
         add(row.pipeline_slug, row.body, f"초안 버전 {row.version}")
     for name, info in _read(_wanted_path()).items():
@@ -173,10 +192,28 @@ def request(db: Session, user: User, pipeline: str, names: list[str], role: str)
     return names
 
 
-def listing(db: Session) -> list[dict[str, Any]]:
-    """정의가 쓰는 비밀마다 — 값 없이 상태만."""
-    from app.modules.relay import services
+def _expiry(found: list[Fact], now: datetime) -> dict[str, Any]:
+    """화면에 낼 만료 — 같은 이름이 여러 대상에 쓰이면 가장 급한 것(거부됨 › 이른 날)."""
+    if not found:
+        return {}
+    far = datetime.max.replace(tzinfo=UTC)
+    worst = min(found, key=lambda one: (not one.rejected, one.expires_at or far))
+    return {
+        "expires_at": worst.expires_at.isoformat() if worst.expires_at else None,
+        "expires_basis": worst.basis,
+        "expires_stage": worst.stage(now),
+        "days_left": worst.days_left(now),
+    }
 
+
+def listing(db: Session) -> list[dict[str, Any]]:
+    """정의가 쓰는 비밀마다 — 값 없이 상태와 만료만. 끝에 클라이언트 인증서 파일."""
+    from app.modules.relay import expiry, services
+
+    now = datetime.now(UTC)
+    known: dict[str, list[Fact]] = {}
+    for fact in expiry.facts(db):
+        known.setdefault(fact.name, []).append(fact)
     screen = stored()
     meta = _read(_meta_path())
     server = services.server_secrets()
@@ -210,8 +247,26 @@ def listing(db: Session) -> list[dict[str, Any]]:
                 "updated_at": info.get("at") if name in screen else None,
                 "updated_by": info.get("by") if name in screen else None,
                 "forbidden": name.upper() in guard.forbidden_env(),
+                "expires_on": info.get("expires_on"),
+                **_expiry([f for f in known.get(name, []) if f.basis != expiry.CERT], now),
             }
         )
+    for name, found in sorted(known.items()):
+        certs = [one for one in found if one.basis == expiry.CERT]
+        if certs:
+            out.append(
+                {
+                    "name": name,
+                    "kind": "cert",
+                    "status": "server",
+                    "note": "서버의 인증서 폴더에 있는 파일입니다. 서버에서 교체합니다.",
+                    "uses": [
+                        {"pipeline": slug, "role": "클라이언트 인증서", "state": IN_USE}
+                        for slug in certs[0].pipelines
+                    ],
+                    **_expiry(certs, now),
+                }
+            )
     return out
 
 
@@ -246,34 +301,63 @@ def _check_name(db: Session, name: str) -> None:
         )
 
 
-def put(db: Session, user: User, request: Request, name: str, value: str) -> dict[str, Any]:
+def put(
+    db: Session,
+    user: User,
+    request: Request,
+    name: str,
+    value: str | None,
+    expires_on: date | None = None,
+) -> dict[str, Any]:
+    """값과 만료일(선택)을 넣는다. `value` 가 None 이면 **만료일만** 고친다 — 값을 다시 볼 수
+    없으니, 만료일을 나중에 적으려고 토큰을 새로 받게 하지 않는다(서버 설정에 둔 값도 된다)."""
     _human_only(request)
     _check_name(db, name)
-    if not value or len(value) > VALUE_MAX or "\n" in value or "\r" in value:
+    if value is None and missing(db, [name]):
+        raise AppError(
+            code("RELAY", 37), f"{name}의 값이 없습니다. 값을 먼저 입력하세요.", status=422
+        )
+    if value is not None and (
+        not value or len(value) > VALUE_MAX or "\n" in value or "\r" in value
+    ):
         raise AppError(
             code("RELAY", 37),
             f"값은 한 줄, {VALUE_MAX}자 이내여야 합니다. 값을 비우려면 삭제하세요.",
             status=422,
         )
+    if value is not None and any(unicodedata.category(one) == "Cf" for one in value):
+        # 화면에는 똑같이 보인다 — 넣은 사람은 값이 맞다고 여기고 연결만 되지 않는다.
+        raise AppError(
+            code("RELAY", 37),
+            "값에 보이지 않는 문자가 있습니다. 발급 화면에서 값을 다시 복사해 입력하세요.",
+            status=422,
+        )
+    day = expires_on.isoformat() if expires_on else None
+    changes: dict[str, Any] = {"name": name, "expires_on": day}
     with _locked():
-        body = stored()
-        was = name in body
-        body[name] = value
-        _write(path(), body)
         meta = _read(_meta_path())
-        meta[name] = {"at": datetime.now(UTC).isoformat(timespec="seconds"), "by": user.email}
+        given = meta.get(name)
+        info: dict[str, Any] = dict(given) if isinstance(given, dict) else {}
+        if value is not None:
+            body = stored()
+            changes["replaced"] = name in body
+            body[name] = value
+            _write(path(), body)
+            info = {"at": datetime.now(UTC).isoformat(timespec="seconds"), "by": user.email}
+        info.pop("expires_on", None)
+        meta[name] = {**info, "expires_on": day} if day else info
         _write(_meta_path(), meta)
     audit.record(
         db,
-        action="relay.secret.set",
+        action="relay.secret.set" if value is not None else "relay.secret.expiry",
         actor=user,
         target_table="relay_secrets",
         target_id=None,
         target_label=name,
-        changes={"name": name, "replaced": was},
+        changes=changes,
     )
     db.commit()
-    return {"name": name, "status": "screen"}
+    return {"name": name, "status": "screen" if name in stored() else "server"}
 
 
 def delete(db: Session, user: User, request: Request, name: str) -> dict[str, Any]:

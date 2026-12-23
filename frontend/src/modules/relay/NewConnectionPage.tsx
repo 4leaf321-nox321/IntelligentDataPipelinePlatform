@@ -43,6 +43,7 @@ import {
 } from '@/modules/relay/connect'
 import type { AuthValues, DefinitionForm, Picked } from '@/modules/relay/connect'
 import { DefinitionTrialView } from '@/modules/relay/DefinitionTrialView'
+import { ScheduleInput } from '@/modules/relay/ScheduleInput'
 import { useAuth } from '@/shared/auth/AuthContext'
 import { isSystemAdmin } from '@/shared/auth/roles'
 import { ErrorNotice } from '@/shared/components/ErrorNotice'
@@ -86,15 +87,30 @@ function Step({ n, title, children }: { n: number; title: string; children: Reac
   )
 }
 
-function Labeled({ label, hint, children }: { label: string; hint?: string; children: ReactNode }) {
+/** 이름 · 입력 한 줄. 입력이 여럿이면 `group`(`label` 안에 `label` 을 두지 않는다). */
+function Labeled({
+  label,
+  hint,
+  group = false,
+  children,
+}: {
+  label: string
+  hint?: string
+  group?: boolean
+  children: ReactNode
+}) {
+  const Tag = group ? 'div' : 'label'
   return (
-    <label className="grid gap-1 text-sm sm:grid-cols-[11rem_1fr] sm:items-start">
+    <Tag
+      className="grid gap-1 text-sm sm:grid-cols-[11rem_1fr] sm:items-start"
+      {...(group ? { role: 'group', 'aria-label': label } : {})}
+    >
       <span className="text-muted-foreground pt-2">{label}</span>
       <span className="space-y-0.5">
         {children}
         {hint && <span className="text-muted-foreground block text-xs">{hint}</span>}
       </span>
-    </label>
+    </Tag>
   )
 }
 
@@ -152,7 +168,6 @@ export default function NewConnectionPage() {
     source: '',
     system: '',
     target: { name: '', server: '', token_env: '' },
-    schedule: { kind: 'manual', at: '01:00', minutes: '60' },
   })
   const [savedDefinition, setSavedDefinition] = useState<DefinitionSaved | null>(null)
   const [schema, setSchema] = useState<TargetSchema | null>(null)
@@ -529,39 +544,8 @@ export default function NewConnectionPage() {
               }
             />
           </Labeled>
-          <Labeled label="실행 주기">
-            <span className="flex flex-wrap items-center gap-2">
-              <select
-                aria-label="실행 주기"
-                className={SELECT}
-                value={meta.schedule.kind}
-                onChange={(event) =>
-                  setMeta({ ...meta, schedule: { ...meta.schedule, kind: event.target.value as DefinitionForm['schedule']['kind'] } })
-                }
-              >
-                <option value="manual">수동</option>
-                <option value="daily">매일</option>
-                <option value="every">N분마다</option>
-              </select>
-              {meta.schedule.kind === 'daily' && (
-                <Input
-                  aria-label="매일 시각"
-                  className="h-9 w-24"
-                  value={meta.schedule.at}
-                  onChange={(event) => setMeta({ ...meta, schedule: { ...meta.schedule, at: event.target.value } })}
-                />
-              )}
-              {meta.schedule.kind === 'every' && (
-                <Input
-                  aria-label="분 간격"
-                  className="h-9 w-24"
-                  value={meta.schedule.minutes}
-                  onChange={(event) =>
-                    setMeta({ ...meta, schedule: { ...meta.schedule, minutes: event.target.value } })
-                  }
-                />
-              )}
-            </span>
+          <Labeled label="실행 주기" group>
+            <ScheduleInput schedule={meta.schedule} onChange={(schedule) => setMeta({ ...meta, schedule })} />
           </Labeled>
           <Button size="sm" onClick={() => void saveDefinition()} disabled={busy !== null}>
             {busy === 'definition' ? <Loader2 className="animate-spin" /> : <Save />}

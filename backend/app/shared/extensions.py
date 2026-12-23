@@ -1,4 +1,4 @@
-"""도메인이 공통 화면에 자기를 끼우는 자리 — **여섯.**
+"""도메인이 공통 화면 · 워커에 자기를 끼우는 자리 — **일곱.**
 
 공통 틀에는 도메인을 모르는 화면이 있고, 그것들은 도메인이 무엇인지 모른다.
 
@@ -8,6 +8,7 @@
     부서 자료 옮기기     -> contents        이 부서가 가진 것을 어떻게 옮기나
     객체의 연도 추론     -> temporal_source  이 객체가 언제 쓰였나
     첨부 올리기 · 떼기   -> attachment_owner 그 자리가 있나 · 고칠 수 있나 · 무엇만 받나
+    작업 워커의 살림     -> watch            멎은 것이 없나(1분마다, `app/worker.py`)
 
 ## 왜 레지스트리인가
 
@@ -35,6 +36,7 @@
 
 from __future__ import annotations
 
+import logging
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -44,6 +46,8 @@ from sqlalchemy import CursorResult, Result
 from sqlalchemy.orm import Session
 
 from app.modules.accounts.models import User
+
+log = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -194,6 +198,7 @@ _contents: list[ContentProvider] = []
 _temporal: list[TemporalProvider] = []
 _attachment_owners: dict[str, AttachmentOwnerProvider] = {}
 _profile: list[Callable[[Session], list[ProfileFact]]] = []
+_watches: list[Callable[[Session], None]] = []
 
 
 # 셋 다 **같은 것을 두 번 넣어도 안전하다.** `create_app()` 은 시험에서 두 번
@@ -209,6 +214,25 @@ def register_maintenance(provider: MaintenanceProvider) -> None:
 def register_stats(provider: StatProvider) -> None:
     if provider not in _stats:
         _stats.append(provider)
+
+
+def register_watch(watch: Callable[[Session], None]) -> None:
+    """작업 워커가 1분마다 부를 것 — **화면을 안 열어도 멎은 것을 알아채는 자리**다. 워커가
+    작업 하나를 오래 돌리는 동안에는 쉰다(같은 바퀴에서 돈다)."""
+    if watch not in _watches:
+        _watches.append(watch)
+
+
+def run_watches(new_session: Callable[[], Session]) -> None:
+    """등록된 것을 차례로 — 하나가 실패해도 나머지와 워커는 그대로 돈다. 저마다 제 세션에서
+    돌고 여기서 커밋한다."""
+    for watch in _watches:
+        try:
+            with new_session() as db:
+                watch(db)
+                db.commit()
+        except Exception:
+            log.exception("감시 실패(다음 차례에 다시): %s", getattr(watch, "__name__", ""))
 
 
 def register_profile_facts(provider: Callable[[Session], list[ProfileFact]]) -> None:

@@ -4,6 +4,9 @@
 
 넣기만 한다. 도는 것은 작업 워커다 — 화면의 「지금 실행」 과 같은 길(`relay_run`)이다. 늦음은
 **워커가 아니라 여기서** 본다 — 워커가 멈추면 끝나는 작업이 없어 끝날 때 알리는 길은 말이 없다.
+
+**이 타이머가 멈추는 것은 워커가 본다** — 한 바퀴가 끝날 때마다 시각을 남기고(`pulse.beat`),
+그것이 멎으면 워커가 알린다.
 """
 
 from __future__ import annotations
@@ -18,7 +21,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import app.all_models  # noqa: F401 — DB 를 만지는 스크립트는 반드시 이것을 읽는다
 from app.database import SessionLocal
-from app.modules.relay import alerts, digest, services, targets
+from app.modules.relay import alerts, digest, expiry, pulse, services, targets
 from app.modules.relay import jobs as _jobs  # noqa: F401 — 작업 종류 등록
 
 log = logging.getLogger("relay_due")
@@ -44,9 +47,13 @@ def main() -> int:
                 failed.append(f"{name}: {str(caught)[:200] or type(caught).__name__}")
                 return empty
 
+        nothing: list[str] = []
+        # 작업 폴더에 쓸 수 없으면(디스크 가득) 아래 단계들이 저마다 실패한다 — 까닭 하나로
+        # 알린다.
+        if why := step("작업 폴더 확인", lambda: alerts.watch_folder(db), ""):
+            failed.append(f"작업 폴더: {why}")
         # 대상 SP 상태를 조회해 둔다 — 지도 · 목록 · 요약은 이 저장값을 읽는다(`targets.py`).
         # 조회는 트랜잭션 밖의 HTTP 라 먼저, 따로 한다.
-        nothing: list[str] = []
         unknown: dict[str, dict[str, Any]] = {}
         checked = step(
             "대상 조회",
@@ -57,7 +64,12 @@ def main() -> int:
         settled = step("적용 확인", lambda: services.settle_all(db, failed), nothing)
         queued = step("실행 등록", lambda: services.enqueue_due(db, failed=failed), nothing)
         late = step("지연 감시", lambda: alerts.watch_late(db, failed=failed), nothing)
+        step("묶음 알림 확인", lambda: alerts.watch_groups(db), nothing)
         summary = step("일일 요약", lambda: digest.send_if_due(db), None)
+        expiring = step("만료 확인", lambda: expiry.check(db), nothing)
+        # **맨 뒤에** — 여기까지 와야 한 바퀴가 끝난 것이다. 앞 단계에서 걸리면 이 시각이 멎고,
+        # 그것을 작업 워커가 본다.
+        step("확인 기록", lambda: pulse.beat(db, list(failed)), None)
     down = [server for server, one in checked.items() if not one.get("reachable")]
     print(f"대상 조회: {len(checked)}개" + (f"(연결 불가: {', '.join(down)})" if down else ""))
     if settled:
@@ -65,6 +77,8 @@ def main() -> int:
     print("작업 추가: " + (", ".join(queued) if queued else "없음"))
     if late:
         print("지연 상태 변경: " + ", ".join(late))
+    if expiring:
+        print("인증 정보 만료 알림: " + ", ".join(expiring))
     if summary is not None:
         print(f"일일 요약: 확인 필요 {summary}건" + ("" if summary else "(전송하지 않음)"))
     if failed:

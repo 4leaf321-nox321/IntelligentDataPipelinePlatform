@@ -81,3 +81,24 @@ class RelayDefinition(Base):
     activated_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
+
+
+class RelayOwner(Base):
+    """파이프라인의 담당자 — 그 파이프라인의 알림을 받을 사람(`owners.py`). **권한이 아니다.**
+    정의의 판에 두지 않는다 — 사람이 바뀔 때마다 새 판을 짓고 시험하게 된다."""
+
+    __tablename__ = "relay_owners"
+
+    pipeline_slug: Mapped[str] = mapped_column(String(40), primary_key=True)
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        PgUUID(as_uuid=True),
+        ForeignKey("users.id", ondelete="CASCADE"),
+        primary_key=True,
+        index=True,
+    )
+    created_by_id: Mapped[uuid.UUID | None] = mapped_column(
+        PgUUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )

@@ -12,6 +12,9 @@
  *
  * 초안은 버릴 수 있다(되돌릴 수 없다 · 번호는 다시 안 쓴다). 켜진 판이 없는 새 파이프라인은 초안을
  * 다 버리면 지도에서 빠지고 이 상세가 404 가 된다 — 그래서 그때는 다시 읽지 않고 목록으로 돌아간다.
+ *
+ * 켜진 판은 「사용 종료」 로 물린다 — 대신할 판이 없어 파이프라인이 멈춘다. 옛 파이프라인을 새것으로
+ * 바꾸는 길이다(레시피에서 타입을 빼면 다음 계획이 대상의 객체를 모두 사용 중지로 보낸다).
  */
 
 import { Fragment, useState } from 'react'
@@ -81,7 +84,8 @@ const othersLeft = (list: DefinitionVersion[], version: number) =>
   list.some((one) => one.version !== version && one.status !== 'discarded')
 
 /** 지금 도는 정의를 사람 말로. */
-function currentText(label: string): string {
+function currentText(label: string, ended: boolean): string {
+  if (ended) return `${label.replace('(사용 종료)', '')}(사용 종료, 실행되지 않음)`
   if (label === '파일') return '정의 파일(사용 중인 버전 없음)'
   if (label.startsWith('초안')) return `${label}(사용 중인 버전이 없어 실행되지 않음)`
   return label
@@ -119,6 +123,7 @@ function TrialNote({ tried, recipes }: { tried: Tried | undefined; recipes: Reci
   const picked = recipes.find((one) => one.version === tried.recipe)
   const rows = tried.result.source?.ok ? tried.result.source.rows : 0
   const capped = trialCapped(tried.result)
+  const held = recipe.withheld?.count ?? 0
   return (
     <>
       {capped ? (
@@ -136,6 +141,12 @@ function TrialNote({ tried, recipes }: { tried: Tried | undefined; recipes: Reci
         <p>
           테스트를 통과했습니다. 원천 {rows.toLocaleString()}행을 변환했습니다(레시피: {recipe.used}).
           {line ? ` 사용 시 전송 예정: ${line}` : ''}
+        </p>
+      )}
+      {held > 0 && (
+        <p className="text-amber-700 dark:text-amber-400">
+          전송 보류 {held.toLocaleString()}건이 있습니다. 해당 항목을 제외하고 전송하며, 대상의 기존 값은
+          유지합니다. 테스트 결과에서 속성과 사유를 확인하세요.
         </p>
       )}
       {picked && picked.status !== 'active' && (
@@ -194,6 +205,11 @@ function AutoApplyNote({ found }: { found: Resource<DefinitionBody | null> }) {
               ? '삭제(사용 중지 · 관계 해제)를 포함한 계획도 적용'
               : '삭제(사용 중지 · 관계 해제)가 없는 계획만 적용'}
           </li>
+          <li>
+            {policy.max_withheld === null
+              ? '전송 보류 건수와 관계없이 적용'
+              : `전송 보류가 마지막 적용보다 ${policy.max_withheld.toLocaleString()}건 이하로 증가한 계획만 적용`}
+          </li>
         </ul>
         <p>
           기준을 충족하지 않으면 계획은 사람의 적용을 기다립니다. 자동 적용하지 않은 사유는 이력에
@@ -211,14 +227,20 @@ export function DefinitionVersions({
   slug,
   definitionLabel,
   draft,
+  ended,
+  waiting,
   recipes,
   onChanged,
 }: {
   slug: string
-  /** 지금 도는 정의 — 「파일」 · 「판 N」 · 「초안 N」. */
+  /** 지금 도는 정의 — 「파일」 · 「판 N」 · 「초안 N」 · 「판 N(사용 종료)」. */
   definitionLabel: string
   /** 켜진 판도 정의 파일도 없는 새 파이프라인(`PipelineDetail.draft`) — 초안을 다 버리면 사라진다. */
   draft: boolean
+  /** 사용을 종료한 파이프라인(`PipelineDetail.ended`) — 돌지 않는다. */
+  ended: boolean
+  /** 적용을 기다리는 계획이 있다 — 사용을 종료하면 여기서 적용할 수 없다. */
+  waiting: boolean
   /** 시험에 쓸 레시피를 고를 것 — 레시피 판 목록(레시피 판 표와 같은 응답). */
   recipes: RecipeVersion[]
   /** 켜거나 버려 상세가 바뀌었다 — 상세를 다시 읽는다. */
@@ -241,6 +263,9 @@ export function DefinitionVersions({
   // 버릴 판도 같은 까닭으로 창을 닫아도 든 채로.
   const [discarding, setDiscarding] = useState<DefinitionVersion | null>(null)
   const [askingDiscard, setAskingDiscard] = useState(false)
+  // 물릴 판도.
+  const [ending, setEnding] = useState<DefinitionVersion | null>(null)
+  const [askingEnd, setAskingEnd] = useState(false)
   const [shown, setShown] = useState<Shown | null>(null)
   const [editing, setEditing] = useState(false)
   const [saved, setSaved] = useState<DefinitionSaved | null>(null)
@@ -299,6 +324,12 @@ export function DefinitionVersions({
     onChanged()
   }
 
+  async function end(version: number) {
+    await relayApi.endDefinition(slug, version)
+    versions.reload()
+    onChanged()
+  }
+
   const list = versions.data ?? []
 
   async function discard(version: number) {
@@ -345,7 +376,7 @@ export function DefinitionVersions({
         작성하고 테스트합니다. 사용 여부는 사람이 이 화면에서 결정하거나, AI가 테스트 결과를 보여 준 뒤
         대화에서 승인합니다. 사용하면 다음 실행부터 같은
         slug의 정의 파일 대신 이 버전을 따릅니다. 현재 정의:{' '}
-        <span className="text-foreground font-medium">{currentText(definitionLabel)}</span>
+        <span className="text-foreground font-medium">{currentText(definitionLabel, ended)}</span>
       </p>
       <ErrorNotice error={versions.error ?? failed} />
       {editing && (
@@ -468,6 +499,20 @@ export function DefinitionVersions({
                           사용
                         </Button>
                       )}
+                      {one.status === 'active' && (
+                        <Button
+                          size="xs"
+                          variant="ghost"
+                          aria-label={`정의 버전 ${one.version} 사용 종료`}
+                          disabled={busy !== null}
+                          onClick={() => {
+                            setEnding(one)
+                            setAskingEnd(true)
+                          }}
+                        >
+                          사용 종료
+                        </Button>
+                      )}
                       {one.status === 'draft' && (
                         <Button
                           size="xs"
@@ -525,7 +570,13 @@ export function DefinitionVersions({
               다음 실행부터 이 버전을 따릅니다. 같은 slug의 정의 파일이 있으면 파일 대신 이 버전을
               사용합니다(파일은 삭제하지 않지만 더 이상 읽지 않음). 실행 주기도 이 버전을 따릅니다.
             </p>
-            {definitionLabel.startsWith('버전') && (
+            {ended && (
+              <p>
+                이 파이프라인은 사용을 종료한 상태입니다. 사용하면 실행 주기에 따른 실행과 대조가 다시
+                시작되고, 마지막 적용 이후 원천에서 변경된 내용이 다음 계획에 포함됩니다.
+              </p>
+            )}
+            {!ended && definitionLabel.startsWith('버전') && (
               <p>
                 현재 사용 중인 정의({definitionLabel})는 '사용 종료'로 변경됩니다. 사용 종료한 버전은
                 언제든 다시 사용할 수 있습니다.
@@ -549,6 +600,34 @@ export function DefinitionVersions({
         confirmDisabled={reading(confirmBody)}
         onConfirm={() => activate(confirming!.version)}
         onClose={() => setAsking(false)}
+      />
+
+      <ConfirmDialog
+        open={askingEnd}
+        title={`정의 버전 ${ending?.version ?? ''} 사용 종료`}
+        description={
+          <div className="space-y-2">
+            <p>
+              파이프라인 <span className="font-mono">{slug}</span>의 실행, 대조, 푸시 수신이 중단됩니다.
+              같은 slug의 정의 파일이 있어도 대신 실행되지 않습니다.
+            </p>
+            <p>
+              대상에 전송한 데이터는 그대로 남습니다. 대상에서도 제거하려면 [취소]를 클릭하고 [전송 데이터
+              회수]를 먼저 하세요. 다른 파이프라인이 이어서 전송하는 경우에는 회수하지 마세요.
+            </p>
+            {waiting && (
+              <p className="text-amber-700 dark:text-amber-400">
+                적용 대기 중인 계획이 있습니다. 사용을 종료하면 이 계획을 적용할 수 없습니다. 필요한
+                계획이면 [취소]를 클릭하고 [적용]을 먼저 하세요.
+              </p>
+            )}
+            <p>버전을 다시 사용하면 마지막 적용 이후부터 이어서 실행합니다.</p>
+          </div>
+        }
+        confirmLabel="사용 종료"
+        destructive
+        onConfirm={() => end(ending!.version)}
+        onClose={() => setAskingEnd(false)}
       />
 
       <ConfirmDialog

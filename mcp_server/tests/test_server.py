@@ -26,6 +26,7 @@ APPROVAL_TOOLS = {
     "pipeline_resume",
     "pipeline_accept",
     "definition_activate",
+    "definition_end",
     "recipe_activate",
     "allowed_hosts_add",
     "type_plan_apply",
@@ -33,8 +34,9 @@ APPROVAL_TOOLS = {
 
 
 def test_승인_도구는_사람의_승인을_요구하고_실행_전에_묻게_한다() -> None:
-    """버전 사용 · 계획 적용 · 재개 · 확인 후 진행 · 허용 주소 · 타입 계획 적용은 사람이
-    대화에서 승인한 뒤에만(ADR 0002). 백엔드가 relay:approve 범위와 승인 문구를 다시 본다."""
+    """버전 사용 · 사용 종료 · 계획 적용 · 재개 · 확인 후 진행 · 허용 주소 · 타입 계획 적용은
+    사람이 대화에서 승인한 뒤에만(ADR 0002). 백엔드가 relay:approve 범위와 승인 문구를 다시
+    본다."""
     tools = {tool.name: tool for tool in server.mcp._tool_manager.list_tools()}
     assert {"recipe_draft_save", "recipe_test", "source_sample", "target_schema"} <= set(tools)
     assert {
@@ -59,6 +61,62 @@ def test_승인_도구는_사람의_승인을_요구하고_실행_전에_묻게_
     assert not {
         name for name in tools if "secret" in name and ("put" in name or "set" in name)
     }
+
+
+def test_계획을_보여_줄_때_보내지_않은_것도_건수와_사유로_말한다(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """승인하는 사람이 「다 간다」 고 읽지 않게. 원천의 예시 값은 싣지 않는다."""
+    body: dict[str, Any] = {
+        "slug": "plm",
+        "state": {"pending": {"job_id": "p-1", "ok": True}},
+        "history": [{"event": "planned", "counts": {}}],
+        "withheld": {
+            "count": 42,
+            "before": 2,
+            "places": [
+                {
+                    "owner": "plm_model",
+                    "name": "model_kind",
+                    "why": "값 매핑에 없는 값",
+                    "rows": 40,
+                    "examples": [{"text": "원천의 날것", "rows": 40}],
+                }
+            ],
+            "refusals": [{"owner": "plm_model", "rows": 2, "examples": []}],
+        },
+    }
+    transport = httpx.MockTransport(lambda _request: httpx.Response(200, json=body))
+    monkeypatch.setattr(server, "_TRANSPORT", transport)
+    review = asyncio.run(server.plan_review(_ctx(), "plm"))
+    assert review["plan"]["plan_job_id"] == "p-1"
+    assert review["withheld"] == {
+        "count": 42,
+        "added_since_last_apply": 40,
+        "reasons": [
+            "plm_model.model_kind: 값 매핑에 없는 값 40건",
+            "plm_model: 대상이 거부한 행 2건",
+        ],
+    }
+    body["withheld"] = None
+    assert asyncio.run(server.plan_review(_ctx(), "plm"))["withheld"] is None
+
+
+def test_곧_만료되는_인증_정보를_묶어서_말한다(monkeypatch: pytest.MonkeyPatch) -> None:
+    """목록을 훑지 않아도 무엇을 바꿔 달라고 할지 안다. 인증서 파일은 화면에서 바꿀 수 없어
+    화면 주소를 주지 않는다."""
+    body = [
+        {"name": "HUB_TOKEN", "status": "screen", "expires_stage": "soon"},
+        {"name": "MES_TOKEN", "status": "server", "expires_stage": ""},
+        {"name": "PLM_TOKEN", "status": "missing"},
+        {"name": "erp.pem", "kind": "cert", "status": "server", "expires_stage": "expired"},
+    ]
+    transport = httpx.MockTransport(lambda _request: httpx.Response(200, json=body))
+    monkeypatch.setattr(server, "_TRANSPORT", transport)
+    status = asyncio.run(server.secrets_status(_ctx()))
+    assert status["missing"] == ["PLM_TOKEN"]
+    assert status["expiring"] == {"HUB_TOKEN": "soon", "erp.pem": "expired"}
+    assert set(status["link"]) == {"PLM_TOKEN", "HUB_TOKEN"}
 
 
 def test_승인_도구는_승인_문구와_본_것을_백엔드에_넘긴다(

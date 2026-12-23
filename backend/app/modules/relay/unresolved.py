@@ -1,8 +1,9 @@
-"""미해결 작업함 — 멈춘 실행의 미해결을 풀 자리(화면 · 시스템 관리자).
+"""미해결 작업함 — 마지막 실행의 미해결을 풀 자리(화면 · 시스템 관리자). 미해결은 실행을
+멈추지 않는다 — 그 칸만 전송 보류고(`relay_core.withheld`), 여기서 풀면 다음 실행이 보낸다.
 
-    읽기     지금 미해결로 멈춘 실행의 미해결 — 참조(대상 타입의 키를 골라 푼다)와 값
-             갈림(레시피 · 원천에서 고친다). 참조마다 대상의 후보(식별자 · 이름 · 별칭과
-             견준 것, 대상이 「여럿과 맞음」 으로 준 것).
+    읽기     마지막 실행의 미해결 — 참조(대상 타입의 키를 골라 푼다)와 값 갈림(레시피 ·
+             원천에서 고친다). 참조마다 대상의 후보(식별자 · 이름 · 별칭과 견준 것, 대상이
+             「여럿과 맞음」 으로 준 것).
     제안     GLM 이 그 후보 안에서 하나를 고른다(`relay_core.llm`) — 설정했을 때만.
     초안     승인한 대응을 지금 레시피에 더해 **레시피 판 초안**으로 저장한다(relay 사전,
              `relay_core.aliases`). 시험 · 사용은 레시피 판에서 사람이.
@@ -74,8 +75,7 @@ def _active(found: Described) -> None:
     if found.draft:
         raise Conflict(
             code("RELAY", 30),
-            f"{found.slug}은 아직 초안입니다. 미해결 처리함은 정의 버전을 사용해 실행한 후에 "
-            "사용할 수 있습니다.",
+            f"{services.unused(found)} 미해결 처리함은 실행한 후에 사용할 수 있습니다.",
         )
 
 
@@ -242,23 +242,23 @@ def read(db: Session, slug: str) -> InboxOut:
     llm = _llm() is not None
     if found.draft:
         return InboxOut(
-            note="아직 초안입니다. 정의 버전을 사용해 실행한 후 미해결이 발생하면 여기에 "
-            "표시됩니다.",
+            note=f"{services.unused(found)} 실행에서 미해결이 발생하면 여기에 표시됩니다.",
             llm=llm,
         )
     work = _work(slug)
     if work is None:
         return InboxOut(
-            note="아직 실행하지 않았습니다. 미해결은 실행이 중단될 때 발생합니다.", llm=llm
-        )
-    blocked = inbox.blocked_run(work)
-    if blocked is None:
-        return InboxOut(
-            note="미해결로 중단된 실행이 없습니다. 마지막 실행이 미해결 없이 완료되었거나 "
-            "다른 사유(수신 검증, 계획 오류)로 중단되었습니다.",
+            note="아직 실행하지 않았습니다. 실행에서 미해결이 발생하면 여기에 표시됩니다.",
             llm=llm,
         )
-    run, at = blocked
+    latest = inbox.open_run(work)
+    if latest is None:
+        return InboxOut(
+            note="미해결이 없습니다. 마지막 실행이 미해결 없이 변환되었거나, 수신 검증으로 "
+            "중단되어 아직 변환하지 않았습니다.",
+            llm=llm,
+        )
+    run, at = latest
     current, label = current_recipe(db, found)
     # 미해결을 낸 그때의 레시피로 읽는다 — 그 뒤 판이 바뀌었어도 칸 · 대상 타입이 맞게.
     stamp = run.rsplit("/", 1)[-1]

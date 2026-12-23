@@ -23,6 +23,7 @@ from app.config import get_settings
 from app.modules.audit import retention
 from app.modules.jobs import services as job_services
 from app.modules.server import performance
+from app.shared import extensions
 
 
 class _Clock:
@@ -89,6 +90,8 @@ def _run(monkeypatch: pytest.MonkeyPatch, *, minutes: int, jobs: set[int]) -> li
     # 정리 시각이 안 옮겨지고, 시험이 보려는 박동과 상관없는 길을 돈다.
     monkeypatch.setattr(performance, "purge_old_timings", lambda _db: 0)
     monkeypatch.setattr(retention, "purge_old_access_logs", lambda _db: 0)
+    # 도메인이 건 감시(중계의 타이머)도 — 가짜 세션으로는 돌 수 없다. 부르는 것은 아래 시험이.
+    monkeypatch.setattr(extensions, "_watches", [])
     worker.run_forever()
     return [*beats, clock.now]
 
@@ -164,6 +167,8 @@ def test_고아_첨부_정리가_오래_걸려도_박동과_작업은_이어진�
     # 정리 시각이 안 옮겨지고, 시험이 보려는 박동과 상관없는 길을 돈다.
     monkeypatch.setattr(performance, "purge_old_timings", lambda _db: 0)
     monkeypatch.setattr(retention, "purge_old_access_logs", lambda _db: 0)
+    # 도메인이 건 감시(중계의 타이머)도 — 가짜 세션으로는 돌 수 없다. 부르는 것은 아래 시험이.
+    monkeypatch.setattr(extensions, "_watches", [])
     try:
         worker.run_forever()
     finally:
@@ -174,3 +179,30 @@ def test_고아_첨부_정리가_오래_걸려도_박동과_작업은_이어진�
     assert turns["n"] >= 3, "정리하는 동안 바퀴가 작업을 집지 못했다"
     limit = worker_module.HEARTBEAT_EVERY + worker_module.IDLE_MAX
     assert _longest_gap([*beats, clock.now]) <= limit, beats
+
+
+def test_도메인이_건_감시를_1분마다_부르고_하나가_실패해도_나머지는_돈다(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """멎은 것을 알아채는 자리다 — 감시 하나의 오류가 워커나 다른 감시를 멈추면 안 된다."""
+    called: list[str] = []
+
+    class _Session:
+        def commit(self) -> None:
+            called.append("commit")
+
+    def broken(_db: Any) -> None:
+        called.append("broken")
+        raise OSError("공유 폴더 응답 없음")
+
+    def fine(_db: Any) -> None:
+        called.append("fine")
+
+    monkeypatch.setattr(extensions, "_watches", [broken, fine])
+    extensions.run_watches(lambda: contextlib.nullcontext(_Session()))  # type: ignore[arg-type,return-value]
+    assert called == ["broken", "fine", "commit"]
+
+    turns: list[float] = []
+    monkeypatch.setattr(extensions, "run_watches", lambda _new: turns.append(1.0))
+    _run(monkeypatch, minutes=10, jobs={3})
+    assert 9 <= len(turns) <= 11, turns

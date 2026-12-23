@@ -68,6 +68,39 @@ describe('중계 표', () => {
     expect(within(rowOf('plm-tasks')).getByTestId('relay-drift')).toHaveTextContent('불일치3건')
   })
 
+  it('파이프라인 — 담당자를 보이고 그 이름으로 찾는다', async () => {
+    const map = sampleMap()
+    const node = map.nodes.find((one) => one.label === 'plm-tasks')!
+    node.detail = { ...node.detail, owners: ['홍길동', '김하나'] }
+    relayApi.map.mockResolvedValue(map)
+    await show('PipelinesPage', '/?view=all')
+    expect(await screen.findByText('담당자 홍길동, 김하나')).toBeInTheDocument()
+    expect(rowOf('plm-models')).not.toHaveTextContent('담당자')
+    await userEvent.type(screen.getByLabelText('파이프라인 검색'), '김하나')
+    expect(screen.queryByText('plm-models')).not.toBeInTheDocument()
+    expect(rowOf('plm-tasks')).toBeInTheDocument()
+  })
+
+  it('파이프라인 — 전송 보류는 늘 있던 것이면 흐리게, 늘었으면 주의의 색과 사유로', async () => {
+    const map = sampleMap()
+    const held = (label: string, withheld: number, withheld_new: number) => {
+      const node = map.nodes.find((one) => one.label === label)!
+      node.detail = { ...node.detail, withheld, withheld_new }
+    }
+    held('plm-tasks', 40, 0)
+    held('plm-models', 40, 37)
+    relayApi.map.mockResolvedValue(map)
+    await show('PipelinesPage', '/?view=all')
+    await screen.findByRole('link', { name: 'plm-models' })
+    const steady = within(rowOf('plm-tasks')).getByTestId('relay-withheld')
+    expect(steady).toHaveTextContent('전송 보류40건')
+    expect(within(steady).getByText('전송 보류')).toHaveClass('bg-muted')
+    const grown = within(rowOf('plm-models'))
+    expect(within(grown.getByTestId('relay-withheld')).getByText('전송 보류')).toHaveClass('bg-amber-500/10')
+    expect(grown.getByText('전송 보류 40건(마지막 적용 이후 37건 증가)')).toBeInTheDocument()
+    expect(within(rowOf('mes-lots')).queryByTestId('relay-withheld')).not.toBeInTheDocument()
+  })
+
   it('파이프라인 — 초안은 회색 배지, 마지막 실행 · 적용은 없다', async () => {
     relayApi.map.mockResolvedValue(withDraft(sampleMap()))
     await show('PipelinesPage', '/?view=all')

@@ -16,7 +16,14 @@ from urllib.parse import urlsplit
 
 from relay_core import autoapply, compute, intake
 from relay_core.autoapply import Policy
-from relay_core.definition import FORMAT, DefinitionError, check_adapter, column_default
+from relay_core.definition import (
+    FORMAT,
+    DefinitionError,
+    check_adapter,
+    column_default,
+    server_key,
+)
+from relay_core.recipe import MALFORMED, flaw
 from relay_core.schedule import Reconcile, ScheduleError, check, check_reconcile, label
 from relay_core.trace import number_text
 
@@ -66,17 +73,26 @@ class Described:
     intake_label: str = intake.label(intake.Policy())
     """자동 적용 — 「미사용」 또는 기준 한 줄(`relay_core.autoapply`)."""
     origin: str = "파일"
-    """정의가 어디서 왔나 — 「파일」 · 「판 N」(켜진 판) · 「초안 N」(켜진 판이 없는 새
-    파이프라인)."""
+    """정의가 어디서 왔나 — 「파일」 · 「버전 N」(켜진 판) · 「버전 N(사용 종료)」 · 「초안
+    N」(켜진 적이 없는 새 파이프라인)."""
     body: dict[str, Any] = field(default_factory=dict)
     draft: bool = False
-    """켜진 판이 없는 새 파이프라인(초안만) — 지도에 서지만 돌지 않는다."""
+    """사용 중인 판이 없다 — 지도에 서지만 돌지 않고, 그 원천 · 대상에 묻지도 않는다. 켜진 적
+    없는 새 파이프라인의 초안이거나, `ended` 면 쓰다가 사용을 종료한 것이다."""
+    ended: bool = False
+    """사용을 종료했다 — 쓰던 정의 판이 있는데 지금 사용 중인 판이 없다(`draft` 도 참이다)."""
     recipe_label: str = "파일"
     """지금 도는 레시피 — 「파일」(정의의 `recipe`) 또는 「판 N」(켜진 판,
     `app/modules/relay`)."""
     problems: list[str] = field(default_factory=list)
     """정의를 읽다가 난 문제 — 지도는 그 파이프라인을 「깨짐」 으로 그린다(안 그리면 없는 줄
     안다)."""
+
+    @property
+    def target_key(self) -> str:
+        """대상의 정체(`definition.server_key`) — 두 파이프라인이 같은 대상에 보내나는 이것으로
+        견준다. 주소를 다르게 적은 같은 대상을 다른 것으로 보면 겹침을 놓친다."""
+        return server_key(self.target_server)
 
 
 def _transform(spec: dict[str, Any]) -> str:
@@ -262,17 +278,22 @@ def describe_body(
     except ValueError as failure:
         out.problems.append(f"레시피를 읽을 수 없습니다: {failure}")
         return out
-    out.types = [
-        str(one["type_slug"]) for one in recipe.get("types") or [] if "type_slug" in one
-    ]
-    out.relations = sorted(
-        {
-            str(one.get("relation"))
-            for one in recipe.get("relations") or []
-            if one.get("relation")
-        }
-    )
-    out.lineage = lineage(recipe, out.columns, same=out.columns_all)
+    try:
+        out.types = [
+            str(one["type_slug"]) for one in recipe.get("types") or [] if "type_slug" in one
+        ]
+        out.relations = sorted(
+            {
+                str(one.get("relation"))
+                for one in recipe.get("relations") or []
+                if one.get("relation")
+            }
+        )
+        out.lineage = lineage(recipe, out.columns, same=out.columns_all)
+    except MALFORMED as failure:
+        # 던지면 정의를 모두 읽는 자리(지도 · 타이머)가 이 파일 하나로 멈춘다.
+        out.problems.append(f"레시피의 형식이 올바르지 않습니다: {flaw(recipe) or failure}")
+        return out
     unknown = sorted({c for step in out.lineage for c in step.columns} - set(out.columns))
     if unknown and not out.columns_all:
         out.problems.append(

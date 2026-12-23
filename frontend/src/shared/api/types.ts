@@ -21,7 +21,12 @@
  * 이 파일이 처음부터 생성물이 아닌 이유는 하나다: 생성기가 `node_modules` 안에
  * 있어서, 저장소를 막 클론한 사람은 **아직 그것을 돌릴 수 없다.** 빌드가 안 되는
  * 틀은 틀이 아니다.
+ *
+ * **이 저장소는 이미 생성한다**(`prebuild`). 손으로 적은 것이 남아 있는 동안은 맨 아래의 검사가 명세와
+ * 견준다 — 서버에서 뺀 칸을 여기 두면 빌드가 멈춘다. 새 타입은 처음부터 `components['schemas']` 로 쓴다.
  */
+
+import type { components } from '@/shared/api/schema'
 
 export interface WorkspaceMembership {
   workspace_id: string
@@ -215,48 +220,32 @@ export interface ExtensionState {
   updated_at: string | null
 }
 
-export interface ServerStatus {
-  app_name: string
-  /** 기계가 읽는 이름 — DB · 쿠키 · 유닛 이름이 여기서 나온다. */
-  app_slug: string
-  /** 지금 켜져 있는 확장. 화면의 ENABLED_EXTENSIONS 와 다르면 새로 고침 전이다. */
-  extensions: string[]
-  /** `.env` 에 적혔는데 이 번들에 없는 이름 — **오타는 여기서만 드러난다.** */
-  extensions_unknown: string[]
-  version: string
-  app_env: string
-  /** 비밀번호를 지운 접속 문자열. **어느 DB 를 보고 있는지가 첫 물음이다.** */
-  database_url_safe: string
-  schema_head: string | null
-  schema_current: string | null
-  /** DB 가 코드보다 뒤처져 있나. 뒤처지면 새 칸을 읽는 화면이 500 을 낸다. */
-  schema_behind: boolean
-  disk: {
-    path: string
-    total_bytes: number
-    free_bytes: number
-    used_percent: number
-  } | null
-  /** 마지막 백업. **「없다」 와 「설정이 없다」 는 다른 일이다.** */
-  backup: {
-    configured: boolean
-    path: string | null
-    last_at: string | null
-    age_hours: number | null
-    stale: boolean
-    problem: string | null
-  }
-  /** 뜻으로 찾기의 바탕(ADR 0050) — pgvector · Ollama · 모델. 배포는 깔다 실패해도 안 멈추므로 여기서 드러난다. */
-  embedding: {
-    /** ready · off(EMBEDDING_BACKEND=off) · problem */
-    state: string
-    backend: string
-    model: string
-    url: string
-    vector_version: string | null
-    dim: number | null
-    problem: string | null
-  }
-  counts: { label: string; count: number }[]
-  started_at: string
-}
+/**
+ * 서버 상태 — **명세에서 만든 타입 그대로 쓴다.** 손으로 적은 것은 서버에서 뺀 칸을 그대로 들고 있어도 빌드가
+ * 통과한다: 틀에서 걷어낸 「의미 검색」 칸을 화면이 계속 읽어, [서버] 화면이 첫 판부터 열리지 않았다(2026-12-23).
+ */
+export type ServerStatus = components['schemas']['ServerStatusOut']
+
+/** `Hand` 의 칸이 `Server` 에 다 있어야 한다 — 하나라도 없으면 그 줄에서 타입 오류가 난다. */
+type Sent<Hand, Server extends Record<keyof Hand, unknown>> = [Hand, Server]
+type Schemas = components['schemas']
+export type HandWritten = [
+  Sent<WorkspaceMembership, Schemas['WorkspaceMembershipOut']>,
+  Sent<CurrentUser, Schemas['UserOut']>,
+  Sent<LoginResponse, Schemas['LoginResponse']>,
+  Sent<Workspace, Schemas['WorkspaceOut']>,
+  Sent<WorkspaceOption, Schemas['WorkspaceOption']>,
+  Sent<WorkspaceReference, Schemas['WorkspaceReferenceOut']>,
+  Sent<Member, Schemas['MemberOut']>,
+  Sent<AccountWorkspace, Schemas['AccountWorkspaceOut']>,
+  Sent<Account, Schemas['AccountOut']>,
+  Sent<AccountSummary, Schemas['AccountSummaryOut']>,
+  Sent<TemporaryPassword, Schemas['TemporaryPasswordResponse']>,
+  Sent<Notice, Schemas['NoticeOut']>,
+  Sent<Notification, Schemas['NotificationOut']>,
+  Sent<AuditEntry, Schemas['AuditEntryOut']>,
+  Sent<AccessLog, Schemas['AccessLogOut']>,
+  Sent<Pat, Schemas['PatOut']>,
+  Sent<MaintenanceItem, Schemas['MaintenanceItemOut']>,
+  Sent<ExtensionState, Required<Schemas['ExtensionOut']>>,
+]

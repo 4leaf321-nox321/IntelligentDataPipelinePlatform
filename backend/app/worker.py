@@ -27,11 +27,13 @@ from app.logging_setup import setup_logging
 from app.modules.audit import retention
 from app.modules.jobs import services
 from app.modules.server import performance
+from app.shared import extensions
 
 log = logging.getLogger("app.worker")
 
 HEARTBEAT_EVERY = 30.0
 RECOVER_EVERY = 60.0
+WATCH_EVERY = 60.0
 PURGE_EVERY = 3600.0
 IDLE_MAX = 5.0
 #: 고아 첨부 정리는 기동 한 시간 뒤가 첫 차례 — 업데이트로 워커가 자주 다시 떠도 밀리지 않게,
@@ -112,6 +114,7 @@ class Worker:
         self.waker = Waker()
         self._last_beat = 0.0
         self._last_recover = 0.0
+        self._last_watch = 0.0
         self._last_purge = 0.0
         hours = get_settings().filestore_gc_hours
         self._gc_every = hours * 3600.0 if hours > 0 else 0.0
@@ -129,6 +132,10 @@ class Worker:
             if revived:
                 log.warning("멎은 작업 %d개를 되살렸습니다", revived)
             self._last_recover = now
+        if now - self._last_watch >= WATCH_EVERY:
+            # 다른 프로세스가 멎었는지 — 도메인이 건 것을 부른다(중계의 실행 주기 타이머).
+            self._last_watch = now
+            extensions.run_watches(SessionLocal)
         if now - self._last_purge >= PURGE_EVERY:
             with SessionLocal() as db:
                 gone = services.purge_expired_files(db)

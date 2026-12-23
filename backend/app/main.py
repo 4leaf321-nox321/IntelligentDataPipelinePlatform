@@ -38,6 +38,7 @@ from app.modules.jobs import routes as jobs_routes
 from app.modules.jobs import services as jobs_services
 from app.modules.notices import routes as notices_routes
 from app.modules.notifications import routes as notifications_routes
+from app.modules.relay import pulse as relay_pulse
 from app.modules.relay import routes as relay_routes
 from app.modules.relay import services as relay_services
 from app.modules.server import performance as server_performance
@@ -47,7 +48,7 @@ from app.modules.workspaces import routes as workspaces_routes
 from app.modules.workspaces import services as workspaces_services
 from app.schema_version import warn_if_behind
 from app.shared import extensions, ops, scopes, system_sources
-from app.shared.access_log import AccessLogMiddleware
+from app.shared.access_log import AccessLogMiddleware, register_polling_route
 from app.shared.errors import NotFound, code, register_error_handlers
 from app.shared.request_context import RequestIdMiddleware
 
@@ -146,6 +147,10 @@ def _register_extensions() -> None:
     extensions.register_maintenance(server_services.maintenance)
     # 적용을 기다리는 중계 계획 · 멈추거나 실패한 파이프라인 — 지도를 안 열어도 홈이 말한다.
     extensions.register_maintenance(relay_services.maintenance)
+    extensions.register_stats(relay_services.stats)
+    # **타이머가 멈추면 워커가 알린다** — 타이머가 멈추면 지연 알림도 함께 멈춰 아무도
+    # 모른다(`relay/pulse.py`).
+    extensions.register_watch(relay_pulse.watch_timer)
     # **느린 요청 · 큰 응답**(ADR 0026) — 작업 목록 한 번이 93MB · 4.4초였던 것을 사용자가
     # 「화면이 느리다」 고 말하고 나서야 알았다(2026-10-09). 문턱을 넘은 경로가 홈에 뜬다.
     extensions.register_maintenance(server_performance.maintenance)
@@ -164,6 +169,9 @@ def _register_extensions() -> None:
     # 플랫폼의 자기소개 — 에이전트가 이 글로 어느 플랫폼에 물을지 고른다. 서버 화면의 다른 쓰기
     # (확장 켜기)는 토큰에 열지 않는다.
     scopes.register_write_scope("/api/server/profile", "relay:write")
+
+    # 사내 모니터링이 1분마다 부르는 주소 — 접근 로그가 그것으로 차지 않게.
+    register_polling_route("/api/relay/health")
 
     # --- 여기에 도메인 확장을 더한다 ---------------------------------------
     #

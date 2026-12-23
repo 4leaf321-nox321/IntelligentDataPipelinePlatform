@@ -8,6 +8,9 @@
  * 이력은 자동 적용이 한 적용(「자동 적용」)을 사람의 적용과 가른다. 타이머의 실행이 기준을 못 넘어
  * 계획이 사람을 기다리면(「자동 적용 안 함」) 그 까닭을 줄 아래에 늘어놓는다.
  *
+ * 보내지 않은 것이 있던 실행은 건수 옆에 「전송 보류 N건」 을 적는다. 타이머의 실행이 실패해 자동으로 다시 돌
+ * 차례가 있으면 사실 목록이 그 시각을 말하고, 다시 돈 작업은 몇 번째 재시도인지 적는다.
+ *
  * 대조(「대조」)는 결과 한 줄과 함께 — 어긋남이 있으면 주의의 배지. 대조가 올린 계획은 원천이 바뀌어
  * 올린 계획과 다른 이름(「보정 계획」)을 쓴다 — 같은 「계획 생성」 이면 원천이 바뀐 줄로 읽힌다. 보낸 것
  * 걷어내기의 계획도 그렇다(「걷어내기 계획」 — 무엇을 골랐나와 함께).
@@ -51,6 +54,10 @@ const EVENT_LABEL: Record<string, string> = {
   retract_cancelled: '회수 계획 취소',
   apply_cancelled: '적용 취소',
   resumed: '재개',
+  discarded: '대기 계획 취소',
+  seen_applied: '적용 확인',
+  target_changed: '대상 변경',
+  released: '기준 출력 제외',
 }
 
 /**
@@ -72,10 +79,11 @@ const JOB_KIND: Record<string, string> = {
   relay_retract: '회수',
 }
 
-/** 작업의 종류 — 대조 작업 중 보정 계획까지 간 것은 그렇다고 적는다. */
+/** 작업의 종류 — 대조 작업 중 보정 계획까지 간 것, 후속 실행, 자동 재시도로 다시 돈 것은 그렇다고 적는다. */
 function jobKind(one: RelayJob): string {
-  if (isPlanJob(one)) return '대조 · 보정 계획'
-  return JOB_KIND[one.kind] ?? one.kind
+  const kind = isPlanJob(one) ? '대조 · 보정 계획' : (JOB_KIND[one.kind] ?? one.kind)
+  const why = [one.follow && `후속 실행 ${one.follow}`, one.retry && `자동 재시도 ${one.retry}`]
+  return [kind, ...why.filter(Boolean)].join(' · ')
 }
 
 /** 이름 · 값 한 줄 — 상세의 사실 목록이 같은 꼴을 쓴다. */
@@ -100,6 +108,14 @@ export function PipelineState({ detail }: { detail: PipelineDetail }) {
         )}
       </Fact>
       <Fact label="마지막 적용">{shownDateTime(state.applied_at)}</Fact>
+      {detail.retry && (
+        <Fact label="자동 재시도">
+          {shownDateTime(detail.retry.at)} 예정
+          <span className="text-muted-foreground ml-1 text-xs">
+            ({detail.retry.number}/{detail.retry.of}회)
+          </span>
+        </Fact>
+      )}
       {state.stopped && (
         <Fact label="중지">
           <div className="space-y-1">
@@ -208,6 +224,16 @@ export function PipelineHistory({ detail }: { detail: PipelineDetail }) {
               <StatusBadge kind="relay_reconcile" value={one.drift ? 'drift' : 'same'} />
             )}
             {line && <span className="text-muted-foreground text-xs">{line}</span>}
+            {Boolean(one.withheld) && (
+              <span className="text-xs text-amber-700 dark:text-amber-400">
+                전송 보류 {one.withheld!.toLocaleString()}건
+              </span>
+            )}
+            {Boolean(one.refused) && (
+              <span className="text-xs text-amber-700 dark:text-amber-400">
+                대상이 거부한 행 {one.refused!.toLocaleString()}건 제외
+              </span>
+            )}
             {(one.event === 'held_accepted' || one.origin === 'retract' || one.event === 'resumed' ||
               one.event === 'retract_cancelled') &&
               one.by && <span className="text-muted-foreground text-xs">{one.by}</span>}

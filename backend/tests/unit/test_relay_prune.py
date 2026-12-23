@@ -60,6 +60,27 @@ def test_최근_것과_상태가_가리키는_것만_남긴다(tmp_path: Path) -
     assert work.prune(2) == []  # 두 번째는 할 일이 없다
 
 
+def test_대상에_둔_것을_얹은_기준은_그_실행의_출력_원천_표와_함께_남는다(
+    tmp_path: Path,
+) -> None:
+    """기준은 `<때>-kept` 인데 원천 표 · 레시피 사본은 `<때>` 로 있다(값 추적이 읽는다). 대기
+    계획의 원래 출력(`Pending.raw`)도 남는다 — 원천이 그때와 같은지 견준다."""
+    work = _folder(tmp_path)
+    for i in range(1, 7):
+        work.path(f"runs/{_at(i)}-kept").mkdir()
+    state = work.load_state()
+    assert state.pending is not None
+    state.applied_run = f"runs/{_at(1)}-kept"
+    state.pending.run = f"runs/{_at(3)}-kept"
+    work.save_state(state)
+    work.prune(1)
+
+    left = [f"{_at(1)}-kept", _at(3), f"{_at(3)}-kept", f"{_at(6)}-kept"]
+    assert [one for one in _names(work, "runs") if one.startswith("2026")] == left
+    sheets = [one for one in _names(work, "work") if one.endswith(".source.csv")]
+    assert sheets == [f"{_at(i)}.source.csv" for i in (1, 3, 6)]
+
+
 def test_0_이면_안_지운다(tmp_path: Path) -> None:
     work = _folder(tmp_path)
     assert work.prune(0) == []
